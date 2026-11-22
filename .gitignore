@@ -1,0 +1,21 @@
+node_modules/
+.next/
+out/
+build/
+*.log
+.env
+.env.local
+data/*.db
+data/*.db-journal
+data/*.db-wal
+data/*.db-shm
+data/uploads/
+.DS_Store
+# 一键启动自动下载的 Node 运行时
+.runtime/
+next-env.d.ts
+tsconfig.tsbuildinfo
+
+# Pi 运行时与本仓无关的助手工具状态
+.pi/
+.workbuddy/

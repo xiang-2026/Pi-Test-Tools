@@ -1,0 +1,73 @@
+/* Lucian UX/UI Prompt #370 · MIT License (c) 2026 Seokwoooo · https://lucianlabs.dev/uxui-prompt/#370
+   对话页左侧「阶段流转图」：由滚动点亮时间轴改造的轻量版。
+   结构与动效值沿用原版（中线渐变填充 scaleY、光点头部、圆点 spring 弹亮）；
+   视觉按需做轻：细栏（线 + 圆点）默认半透明，状态文案默认不展示、hover 圆点时浮出玻璃卡。
+   驱动源为对话流（.production-thread-scroll）滚动；颜色走项目 --ux-* 令牌层。 */
+
+/* 叠加定位需要：主列成为定位上下文（:has 限定只在挂载本组件时生效，不改动全局规则） */
+.production-main:has(> .u370) { position: relative; }
+
+/* 轻量细栏（更轻一档）：默认 35% 透明度，悬停恢复；指针只落在圆点上，不挡对话流 */
+.u370 {
+  position: absolute; left: 8px; top: 50%; transform: translateY(-50%); z-index: 5;
+  width: 26px; pointer-events: none; opacity: .35;
+  transition: opacity .25s ease;
+}
+.u370:hover, .u370:focus-within { opacity: 1; }
+
+/* 纵向轨道：每阶段一行；中线居中 */
+.u370-tl { position: relative; padding: 6px 0; }
+.u370-ln {
+  position: absolute; left: 50%; top: 10px; bottom: 10px; width: 1.5px; margin-left: -.75px;
+  border-radius: 2px; background: var(--ux-line);
+}
+.u370-ln i {
+  position: absolute; left: 0; top: 0; width: 100%; height: 100%; border-radius: 2px;
+  background: linear-gradient(var(--ux-accent), var(--ux-accent-2));
+  transform-origin: 50% 0; transform: scaleY(var(--p, 0));
+}
+.u370-ln i::after {
+  content: ""; position: absolute; left: 50%; bottom: -3px; width: 6px; height: 6px; margin-left: -3px;
+  border-radius: 50%; background: var(--ux-accent-2);
+  box-shadow: 0 0 6px var(--ux-accent-2);
+  transform: scaleY(calc(1 / max(var(--p, 0), .02)));
+}
+.u370-ev { position: relative; height: 40px; }
+/* 圆点：可点击跳转到对应阶段卡片；到达时轻弹亮（小尺寸、弱光环） */
+.u370-dot {
+  position: absolute; left: 50%; top: 5px; width: 10px; height: 10px; margin-left: -5px;
+  border-radius: 50%; border: 0; padding: 0; background: var(--ux-surface);
+  box-shadow: 0 0 0 2px var(--ux-line-2);
+  pointer-events: auto; cursor: pointer;
+  transition: box-shadow .3s, transform .45s var(--ux-spring), background-color .3s;
+}
+.u370-ev.on .u370-dot {
+  background: var(--ux-accent);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--ux-accent) 18%, transparent);
+  transform: scale(1.1);
+}
+.u370-dot:focus-visible { outline: 2px solid var(--ux-accent); outline-offset: 2px; }
+/* 状态卡：默认不展示（透明 + 轻位移）；hover / 键盘聚焦圆点时浮出玻璃卡（线右侧） */
+.u370-cd {
+  position: absolute; top: -5px; left: calc(50% + 10px); width: max-content; max-width: 132px;
+  padding: 5px 9px; border-radius: 9px;
+  background: var(--ux-glass); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+  box-shadow: 0 0 0 1px var(--ux-glass-line), 0 6px 18px -8px var(--ux-shadow);
+  opacity: 0; transform: translateX(-6px);
+  pointer-events: none; white-space: nowrap;
+  transition: opacity .28s ease, transform .45s var(--ux-spring);
+}
+.u370-ev:hover .u370-cd,
+.u370-dot:focus-visible + .u370-cd { opacity: 1; transform: none; }
+.u370-cd b {
+  display: inline-block; font: 850 10px/1.1 ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--ux-accent); margin-right: 5px;
+}
+.u370-cd span { display: inline-block; font-size: 10.5px; font-weight: 700; line-height: 1.3; }
+.u370-cd em { display: inline-block; margin-left: 5px; font-style: normal; font-size: 9.5px; line-height: 1.3; color: var(--ux-ink-3); }
+.u370-ev.on .u370-cd em.is-done { color: var(--ux-mint); }
+.u370-ev.on .u370-cd em.is-running { color: var(--ux-accent); }
+
+@media (prefers-reduced-motion: reduce) {
+  .u370, .u370 * { transition-duration: .001ms !important; scroll-behavior: auto !important; }
+}

@@ -1,0 +1,36 @@
+{
+  "name": "pi-testing-tools",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "测试用例智能生产平台 (Test Case Studio) - 基于 Pi Coding Agent SDK 的二次开发",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "typecheck": "tsc --noEmit",
+    "db:reset": "node -e \"require('node:fs').rmSync('./data/test-case-studio.db',{force:true});require('node:fs').rmSync('./data/test-case-studio.db-wal',{force:true});require('node:fs').rmSync('./data/test-case-studio.db-shm',{force:true});console.log('db reset')\""
+  },
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "^1.1.0",
+    "@headlessui/react": "^2.2.10",
+    "@tanstack/react-table": "^8.21.3",
+    "mammoth": "^1.13.0",
+    "next": "^15.5.0",
+    "pdfjs-dist": "^6.4.299",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "simple-mind-map": "^0.14.0-fix.3",
+    "sqlite-vec": "^0.1.9",
+    "typebox": "^1.3.27"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "typescript": "^5.7.0"
+  }
+}

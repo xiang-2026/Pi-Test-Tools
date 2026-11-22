@@ -1,0 +1,1840 @@
+"use client";
+
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { useEffect, useRef, useState } from "react";
+import Markdown from "@/components/Markdown";
+import NavIcon from "@/components/layout/NavIcon";
+import Modal from "@/components/ui/Modal";
+import ModelPicker from "@/components/ui/ModelPicker";
+import PermissionModeSwitch, { usePermissionMode } from "@/components/ui/PermissionModeSwitch";
+import RadialAttachFab, { type RadialAttachAction } from "@/components/ui/RadialAttachFab";
+import { useToast } from "@/components/ui/Toast";
+import { useKbAttachments, type KbAttachment } from "@/components/knowledge/useKbAttachments";
+import { fetchModelsAction, setActiveModelAction, type ClientModel } from "@/actions/models";
+import { createKnowledgeBaseFromFolderAction, fetchKbSuggestionsAction, fetchKnowledgeOptionsAction, pickKnowledgeBaseFolderAction } from "@/actions/knowledge";
+import type { KnowledgeOption } from "@/lib/queries";
+import { UPLOAD_ACCEPT, UPLOAD_MAX_BYTES } from "@/lib/parse/scopes";
+import { streamSse, type SseProposal } from "@/lib/sse";
+import { KB_FINAL_MARK } from "@/lib/kb/final-mark";
+import type { KnowledgeBase } from "@/lib/types";
+
+interface Msg {
+  role: "user" | "assistant";
+  text: string;
+  /** 本条消息发送时引用的 Skill。 */
+  skill?: string;
+  /** 实际回答通道（pi / llm / local），完成后回填。 */
+  via?: string;
+  /** 创建时间（毫秒），用于消息操作栏时间戳。 */
+  createdAt?: number;
+  /** 回答失败（服务端 error 事件），气泡标红并提供重试。 */
+  error?: boolean;
+  /** 用户主动停止生成。 */
+  stopped?: boolean;
+  /** 本轮回答的思考过程正文（流结束后回填）。 */
+  thinking?: string;
+  /** 思考耗时（秒），折叠块标题展示。 */
+  thinkingSeconds?: number;
+  /** 随消息发送的附件文件名（气泡下方以 pill 展示，对齐 ZCode）。 */
+  attachments?: string[];
+}
+
+/** 历史会话条目（问答页「历史」下拉）：跨全部知识库，置顶优先。 */
+interface KbHistoryItem {
+  conversation_id: string;
+  kb_id: string;
+  kb_name: string;
+  title: string;
+  message_count: number;
+  last_active_at: string;
+  pinned: boolean;
+}
+
+/** 上传文件解析后的附件内容（随消息一并发送）。 */
+export interface Attachment {
+  name: string;
+  content: string;
+  warnings: string[];
+}
+
+/** 首页入口带入对话页的首条附件（sessionStorage 暂存键）。 */
+export const KB_PENDING_ATTACHMENT_KEY = "tcs.kbPendingAttachment";
+
+/** Lucian #011 径向上传菜单的四个入口：按类型预过滤文件选择器（accept 与 UPLOAD_ACCEPT 同源拆分，
+    「全部」保留原回形针按钮不过滤的行为）。 */
+const KB_ATTACH_ACTIONS: RadialAttachAction[] = [
+  { key: "image", label: "图片", icon: "image", accept: ".png,.jpg,.jpeg,.webp", tone: "linear-gradient(140deg,#ffb066,#ff7a45)" },
+  { key: "doc", label: "文档", icon: "file", accept: ".pdf,.doc,.docx,.ppt,.pptx,.xls,.xlsx", tone: "linear-gradient(140deg,#6fa6ff,#2e7bdb)" },
+  { key: "text", label: "文本", icon: "text", accept: ".md,.markdown,.txt,.csv,.json,.html,.htm,.yaml,.yml", tone: "linear-gradient(140deg,#4dddb4,#159c77)" },
+  { key: "all", label: "全部", icon: "paperclip", accept: UPLOAD_ACCEPT, tone: "linear-gradient(140deg,#a794f7,#6a56d6)" },
+];
+
+const SUGGESTED_QUESTIONS = [
+  "这个知识库包含哪些内容？",
+  "有哪些历史缺陷和根因？",
+  "总结这个知识库的测试重点",
+];
+
+/** 初始化指令：交给知识库文档 Skill 在对话中生成规则与索引提案。 */
+const INIT_PROMPT = "请按初始化模板为这个知识库生成 CLAUDE.md 和 README.md 规则与索引，并给出目录结构建议。";
+
+function channelLabel(via: string): string {
+  if (via.startsWith("pi:")) return `Pi Agent · ${via.slice(3)}`;
+  if (via.startsWith("llm:")) return `LLM · ${via.slice(4)}`;
+  return "本地检索";
+}
+
+/** 消息时间戳：同天显示时刻，跨天显示「月日 时刻」（对齐 ZCode messageTimeLabel）。 */
+function formatMsgTime(ts: number): string {
+  const d = new Date(ts);
+  const hm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  return d.toDateString() === new Date().toDateString() ? hm : `${d.getMonth() + 1}月${d.getDate()}日 ${hm}`;
+}
+
+/** 历史列表时间：本年内「月-日 时:分」，跨年带年份。 */
+function formatHistoryTime(value: string): string {
+  const d = new Date(value.replace(" ", "T"));
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return d.getFullYear() === new Date().getFullYear()
+    ? `${d.getMonth() + 1}-${d.getDate()} ${hm}`
+    : `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()} ${hm}`;
+}
+
+/** 解析 DB 的 created_at（本地时区 "YYYY-MM-DD HH:MM:SS"）。 */
+function parseDbTime(value: string): number {
+  const ts = new Date(value.replace(" ", "T")).getTime();
+  return Number.isNaN(ts) ? Date.now() : ts;
+}
+
+/** 思考折叠块未展开时的单行预览：取正文最后一段非空文本的尾部（对齐 ZCode 尾行预览）。 */
+export function thinkingTail(text: string, max = 64): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  return clean.length > max ? `…${clean.slice(-max)}` : clean;
+}
+
+/**
+ * 按最终回答标记切分流式/完成态文本（对齐 ZCode 过程提示语义）：
+ * - 过程提示：最后一个标记之前的文字——流式期间以弱化样式展示，完成后隐藏（服务端 answer 已裁剪）；
+ * - 正文：标记之后的内容；流式期间尚未出现标记时正文暂空（整段视为过程提示）。
+ */
+export function splitFinalMark(text: string, streaming: boolean): { process: string; body: string } {
+  const idx = text.lastIndexOf(KB_FINAL_MARK);
+  if (idx >= 0) return { process: text.slice(0, idx).trim(), body: text.slice(idx + KB_FINAL_MARK.length).trim() };
+  return streaming ? { process: text.trim(), body: "" } : { process: "", body: text };
+}
+
+function proposalModeLabel(mode: SseProposal["mode"]): string {
+  return mode === "create" ? "新增" : mode === "update" ? "更新" : "追加";
+}
+
+// 知识库对话调试页：独立路由，输入卡与整体布局参考「用例生成」的初始对话页。
+// entryOnly：首页入口模式——只展示欢迎输入卡，点发送交给 onLaunch（由调用方跳转对话页）。
+// initialQuestion：挂载后自动发送一次的问题（配合对话页 ?q= 参数），发出后从 URL 清掉避免刷新重发。
+export default function KnowledgeChatPage({
+  kb,
+  entryOnly = false,
+  initialQuestion,
+  initialConversationId,
+  onLaunch,
+}: {
+  kb: KnowledgeBase | null;
+  entryOnly?: boolean;
+  initialQuestion?: string;
+  /** 首页历史入口带入的会话 ID：挂载后自动恢复该会话，并从 URL 清掉 conv 参数。 */
+  initialConversationId?: string;
+  onLaunch?: (question: string, kbId: string, attachments: Attachment[]) => void;
+}) {
+  const toast = useToast();
+  const router = useRouter();
+  const [messages, setMessages] = useState<Msg[]>([]);
+  const [input, setInput] = useState("");
+  const [busy, setBusy] = useState(false);
+  // 中文输入法组合态：组合期间的 Enter 是确认候选词，不能触发发送（与其余两个输入框同一防护）。
+  const [composing, setComposing] = useState(false);
+  const [models, setModels] = useState<ClientModel[]>([]);
+  // 单库本地 wiki 走 ai-knowledge-base 主脑技能；全部知识库 / 在线库仍走旧的问答技能。
+  const skill = kb && kb.id !== "all" && kb.category !== "online" ? "ai-knowledge-base" : "kb-chat";
+  // 知识库选择：首页入口默认不选中（占位「选择知识库」）；对话页进入时即为当前知识库。
+  const [kbOptions, setKbOptions] = useState<KnowledgeOption[]>([]);
+  const [selectedKbId, setSelectedKbId] = useState(entryOnly || kb?.id === "all" ? "" : (kb?.id ?? ""));
+  const [kbMenuOpen, setKbMenuOpen] = useState(false);
+  const [kbQuery, setKbQuery] = useState("");
+  // 新建知识库：吊起原生文件夹选择器（macOS Finder），选中并校验通过后弹窗确认再创建。
+  const [pickingFolder, setPickingFolder] = useState(false);
+  const [confirmFolder, setConfirmFolder] = useState<{ path: string; name: string } | null>(null);
+  const [creatingKb, setCreatingKb] = useState(false);
+  const [via, setVia] = useState<string | null>(null);
+  // 多附件（对齐 ZCode）：每个文件独立解析（parsing → ready/failed），全部就绪才可发送。
+  const kbAttachments = useKbAttachments("kb-import", (max) => toast(`最多只能添加 ${max} 个附件`, "error"));
+  const { items: attachItems, addFiles, remove: removeAttachment, retry: retryAttachment, clearAll: clearAttachments, blocked: attachmentsBlocked } = kbAttachments;
+  const [previewKbAttach, setPreviewKbAttach] = useState<KbAttachment | null>(null);
+  // 拖拽态：文件悬停输入框时高亮。
+  const [dragOver, setDragOver] = useState(false);
+  // 回答内图片点击放大（对话命中图片的适配展示）。
+  const [zoomImage, setZoomImage] = useState<{ src: string; alt: string } | null>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+  // 知识库主脑会话：conversationId 用于持久化多轮消息与写入提案；刷新后从 sessionStorage 恢复。
+  const [conversationId, setConversationId] = useState<string | null>(null);
+  // 执行权限（对齐 ZCode 权限模式）：按会话保存，新会话沿用最近一次选择。
+  const [permission, setPermission] = usePermissionMode("kb", conversationId);
+  const appliedRecordRef = useRef<string | null>(null);
+  const [proposals, setProposals] = useState<SseProposal[]>([]);
+  const [toolActivity, setToolActivity] = useState<string | null>(null);
+  // 对话进行状态：思考阶段 / 工具调用阶段 / 生成回答阶段。
+  const [thinking, setThinking] = useState(false);
+  // 思考过程（对齐 ZCode reasoning 折叠块）：正文流式累积，计时在首个正文增量时冻结，结束后回填到最后一条消息。
+  const [thinkingDraft, setThinkingDraft] = useState("");
+  const thinkingDraftRef = useRef("");
+  const [thinkingClock, setThinkingClock] = useState<{ since: number; ended: number | null } | null>(null);
+  const thinkingSinceRef = useRef<number | null>(null);
+  const [nowMs, setNowMs] = useState(Date.now());
+  // 历史会话（轻量）：顶部下拉列表，点击恢复 / 删除。
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [history, setHistory] = useState<KbHistoryItem[]>([]);
+  // 重命名中的会话：ID + 输入草稿（Enter 保存 / Esc 取消）。
+  const [renaming, setRenaming] = useState<{ id: string; title: string } | null>(null);
+  const historyRef = useRef<HTMLDivElement>(null);
+  // 消息复制反馈：最近复制成功的消息下标，1200ms 后恢复。
+  const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
+  // 滚动跟随（对齐 ZCode timelineScrollAnchor 的简化版）：离底 48px 内视为跟随，否则显示回底按钮。
+  const followingRef = useRef(true);
+  const [showJump, setShowJump] = useState(false);
+  const [hasRules, setHasRules] = useState<boolean | null>(null);
+  const [applying, setApplying] = useState(false);
+  const [applyError, setApplyError] = useState<string | null>(null);
+  // 预置提示词可在系统设置中配置；挂载时异步拉取，未加载前先显示内置默认。
+  const [suggestions, setSuggestions] = useState<string[]>(SUGGESTED_QUESTIONS);
+  const threadRef = useRef<HTMLDivElement>(null);
+  const kbMenuRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  // 流活动看门狗：记录最近一次收到 SSE 事件的时刻；长时间无任何事件视为流悬挂，自动中断，
+  // 避免 busy 永久为 true（表现为输入框无法发送、「流程卡死」）。
+  const lastActivityRef = useRef(Date.now());
+  const watchdogFiredRef = useRef(false);
+  // 看门狗中止后的自动重试：每轮最多一次。autoRetried 记录额度是否已用；retryCall 标记
+  // 「下一次 send 调用是重试」，用于在 send 入口区分并保持额度已用状态。
+  const autoRetriedRef = useRef(false);
+  const retryCallRef = useRef(false);
+
+  const selectedKbName =
+    (selectedKbId && kb && selectedKbId === kb.id && kb.id !== "all" ? kb.name : undefined) ??
+    kbOptions.find((option) => option.id === selectedKbId)?.name ??
+    "";
+  const kbKeyword = kbQuery.trim().toLowerCase();
+  const filteredKbOptions = kbKeyword
+    ? kbOptions.filter(
+        (option) =>
+          option.name.toLowerCase().includes(kbKeyword) ||
+          (option.project_name ?? "").toLowerCase().includes(kbKeyword),
+      )
+    : kbOptions;
+
+  const chooseKb = (id: string) => {
+    setKbMenuOpen(false);
+    setKbQuery("");
+    setSelectedKbId(id);
+    // 对话页切换知识库需要重新建立会话；首页入口仅记录选择，发送时再跳转。
+    if (!entryOnly && kb && id !== kb.id) {
+      router.push(`/knowledge-base/chat?kb=${encodeURIComponent(id)}`);
+    }
+  };
+
+  const conversationKey =
+    kb && kb.id !== "all" && kb.category !== "online" ? `tcs:kb-conv:${kb.id}` : "";
+
+  // 每次进入对话页都开启新对话，不恢复历史记录；确认规则初始化状态并预载历史会话列表。
+  useEffect(() => {
+    if (!conversationKey || entryOnly || !kb) return;
+    let cancelled = false;
+    fetch(`/api/kb-chat?kbId=${encodeURIComponent(kb.id)}`, { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled || !data) return;
+        if (typeof data.hasRules === "boolean") setHasRules(data.hasRules);
+        if (Array.isArray(data.conversations)) setHistory(data.conversations);
+      })
+      .catch(() => {});
+    setConversationId(null);
+    setMessages([]);
+    setProposals([]);
+    return () => {
+      cancelled = true;
+    };
+  }, [conversationKey, entryOnly, kb?.id]);
+
+  // 首页历史入口带入 ?conv=：挂载后恢复该会话，并从 URL 清掉 conv 参数避免刷新重复恢复。
+  const initialConvRef = useRef(false);
+  useEffect(() => {
+    if (entryOnly || !kb || kb.id === "all" || kb.category === "online") return;
+    const convId = initialConversationId?.trim();
+    if (!convId || initialConvRef.current) return;
+    initialConvRef.current = true;
+    void restoreConversation(convId);
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has("conv")) {
+        url.searchParams.delete("conv");
+        window.history.replaceState(null, "", url.pathname + url.search);
+      }
+    } catch {
+      /* URL 解析失败不影响恢复 */
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialConversationId, entryOnly, kb?.id]);
+
+  const newConversation = () => {
+    if (conversationKey) sessionStorage.removeItem(conversationKey);
+    setConversationId(null);
+    setMessages([]);
+    setProposals([]);
+    setApplyError(null);
+    setVia(null);
+    followingRef.current = true;
+    setShowJump(false);
+  };
+
+  useEffect(() => {
+    fetchModelsAction().then(setModels).catch(() => setModels([]));
+    fetchKbSuggestionsAction()
+      .then((list) => setSuggestions(list.length ? list : SUGGESTED_QUESTIONS))
+      .catch(() => {});
+  }, []);
+
+  // 知识库列表：新建/删除知识库后由页面广播 tcs:kb-changed 刷新。
+  useEffect(() => {
+    const load = () =>
+      fetchKnowledgeOptionsAction()
+        .then((items) => {
+          setKbOptions(items);
+          // 当前选中的知识库被移除后回到未选择状态，避免继续向已删除的库提问。
+          setSelectedKbId((current) =>
+            current && !items.some((item) => item.id === current) ? "" : current,
+          );
+        })
+        .catch(() => setKbOptions([]));
+    load();
+    window.addEventListener("tcs:kb-changed", load);
+    return () => window.removeEventListener("tcs:kb-changed", load);
+  }, []);
+
+  // 对话页 URL 变更（前进/后退）时，选中项跟随当前知识库；首页入口保持用户选择。
+  useEffect(() => {
+    if (entryOnly) return;
+    setSelectedKbId(kb?.id && kb.id !== "all" ? kb.id : "");
+  }, [entryOnly, kb?.id]);
+
+  // 系统设置里切换/增删模型后同步下拉列表
+  useEffect(() => {
+    const handler = () => fetchModelsAction().then(setModels).catch(() => {});
+    window.addEventListener("tcs:models-changed", handler);
+    return () => window.removeEventListener("tcs:models-changed", handler);
+  }, []);
+
+
+  // 点击菜单外部时关闭知识库下拉
+  useEffect(() => {
+    if (!kbMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (!kbMenuRef.current?.contains(e.target as Node)) setKbMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [kbMenuOpen]);
+
+  // 流式期间按「跟随」状态滚动（对齐 ZCode timelineScrollAnchor）：用户上翻即停止跟随，
+  // 是否回到跟随由 onScroll 里的落点裁决（程序化滚动始终落在底部，因此只会确认跟随）。
+  useEffect(() => {
+    const el = threadRef.current;
+    if (!el || !followingRef.current) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: busy ? "auto" : "smooth" });
+  }, [messages, busy, thinkingDraft]);
+
+  // 思考计时：思考进行中每秒刷新一次「思考中 Ns」。
+  useEffect(() => {
+    if (!thinkingClock || thinkingClock.ended != null || !busy) return;
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [thinkingClock, busy]);
+
+  // 点击菜单外部时关闭历史下拉
+  useEffect(() => {
+    if (!historyOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (!historyRef.current?.contains(e.target as Node)) setHistoryOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [historyOpen]);
+
+  useEffect(() => () => abortRef.current?.abort(), []);
+
+  // ?q= 自动发送一次（首页输入后跳转对话页）；发出后从 URL 清掉 q，避免刷新页面重复发送。
+  // StrictMode 双挂载时卸载清理会 abort 刚发出的请求：发送延迟到挂载定时器，清理时撤销并复位标记。
+  const autoSentRef = useRef(false);
+  useEffect(() => {
+    const q = initialQuestion?.trim();
+    if (!q || autoSentRef.current || !kb) return;
+    autoSentRef.current = true;
+    const timer = setTimeout(() => {
+      autoSentRef.current = false;
+      // 读取首页入口带入的首条附件并合并进首条消息，读后即清避免刷新重发。
+      // 兼容旧格式（单个对象）与新格式（数组）。
+      let pending: Attachment[] = [];
+      try {
+        const raw = sessionStorage.getItem(KB_PENDING_ATTACHMENT_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw) as Attachment | Attachment[];
+          pending = Array.isArray(parsed) ? parsed.filter((a) => a && a.name && a.content) : parsed?.content ? [parsed] : [];
+          sessionStorage.removeItem(KB_PENDING_ATTACHMENT_KEY);
+        }
+      } catch {
+        /* 忽略损坏的暂存 */
+      }
+      try {
+        const url = new URL(window.location.href);
+        if (url.searchParams.has("q")) {
+          url.searchParams.delete("q");
+          window.history.replaceState(null, "", url.pathname + url.search);
+        }
+      } catch {
+        /* URL 解析失败不影响发送 */
+      }
+      void send(q, pending);
+    }, 0);
+    return () => {
+      clearTimeout(timer);
+      autoSentRef.current = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialQuestion, kb]);
+
+  // 入口模式：发送 → 交给 onLaunch（由调用方跳转对话页）；普通模式：就地发送
+  const launchOrSend = () => {
+    const q = input.trim();
+    // 首页入口未选择知识库时不允许发送（Enter 路径兜底提示；按钮同步置灰）。
+    if (entryOnly && !selectedKbId) {
+      toast("请先选择知识库，再开始对话", "info");
+      return;
+    }
+    if (!q && !attachItems.length) return;
+    if (entryOnly && onLaunch) {
+      const sending = attachItems.filter((item) => item.status === "ready");
+      const first = sending[0];
+      onLaunch(q || `请分析上传的文件「${first?.name ?? ""}」`, selectedKbId || "all", sending.map((item) => ({ name: item.name, content: item.content ?? "", warnings: item.warnings })));
+      clearAttachments();
+      setInput("");
+      return;
+    }
+    void send();
+  };
+
+  // 选择/拖拽/粘贴文件：超限与超大小直接提示，其余进入逐文件解析队列。
+  const acceptFiles = (files: FileList | File[] | null | undefined) => {
+    const list = [...(files ?? [])];
+    if (!list.length) return;
+    const oversize = list.filter((f) => f.size > UPLOAD_MAX_BYTES);
+    if (oversize.length === 1 && list.length === 1) {
+      toast("文件大小不能超过 16MB", "error");
+      return;
+    }
+    if (oversize.length) toast(`${oversize.map((f) => f.name).join("、")} 超过 16MB，已跳过`, "error");
+    const rest = list.filter((f) => f.size <= UPLOAD_MAX_BYTES);
+    if (rest.length) addFiles(rest);
+  };
+
+  if (!kb) {
+    return (
+      <div className="page page-fill">
+        <div className="page-head">
+          <div>
+            <h1 className="page-title">对话调试</h1>
+            <div className="page-sub">知识库不存在或已被删除</div>
+          </div>
+        </div>
+        <div className="card">
+          <div className="empty">
+            <div className="big"><NavIcon name="book" size={26} /></div>
+            请返回知识库列表重新选择。
+            <div className="mt12"><Link className="link-btn link-back" href="/knowledge-base"><NavIcon name="arrow-left" size={13} /> 返回知识库</Link></div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  /** 结束本轮思考计时：返回要回填到最后一条消息的思考字段（对齐 ZCode reasoning 耗时）。 */
+  const finalizeThinking = (): Pick<Msg, "thinking" | "thinkingSeconds"> => {
+    const since = thinkingSinceRef.current;
+    thinkingSinceRef.current = null;
+    setThinkingClock(null);
+    setThinking(false);
+    if (!since) return {};
+    return {
+      thinking: thinkingDraftRef.current,
+      thinkingSeconds: Math.max(1, Math.round((Date.now() - since) / 1000)),
+    };
+  };
+
+  // 看门狗：生成中每 5s 检查一次，超过 150s 没有任何流事件即中止请求（服务端也有 5min 总超时兜底）。
+  useEffect(() => {
+    if (!busy) return;
+    const id = setInterval(() => {
+      if (Date.now() - lastActivityRef.current > 150_000) {
+        watchdogFiredRef.current = true;
+        abortRef.current?.abort();
+      }
+    }, 5_000);
+    return () => clearInterval(id);
+  }, [busy]);
+
+  const send = async (questionArg?: string, attachmentsArg?: Attachment[]) => {
+    // retryCallRef 标记本次调用来自看门狗自动重试：重试轮内 autoRetried 保持 true（不再重试）；
+    // 其余发送（手动 / 重新生成 / 首条入口）都把 autoRetried 复位，重新获得一次重试额度。
+    const isRetryCall = retryCallRef.current;
+    retryCallRef.current = false;
+    if (!isRetryCall) autoRetriedRef.current = false;
+    const question = (questionArg ?? input).trim();
+    // 首条入口流程显式传附件；常规发送取输入框中已就绪的附件（解析中/失败会阻止发送）。
+    const attachList = attachmentsArg ?? attachItems.filter((item) => item.status === "ready").map((item) => ({ name: item.name, content: item.content ?? "", warnings: item.warnings }));
+    if ((!question && !attachList.length) || busy || attachmentsBlocked) return;
+    setInput("");
+    clearAttachments();
+    setApplyError(null);
+    thinkingDraftRef.current = "";
+    setThinkingDraft("");
+    const createdAt = Date.now();
+    setMessages((m) => [
+      ...m,
+      {
+        role: "user",
+        text: question || (attachList.length === 1 ? `上传文件：${attachList[0].name}` : `上传 ${attachList.length} 个文件`),
+        skill,
+        createdAt,
+        ...(attachList.length ? { attachments: attachList.map((a) => a.name) } : {}),
+      },
+      { role: "assistant", text: "", skill, createdAt },
+    ]);
+    setBusy(true);
+    setVia(null);
+    setThinking(false);
+    setToolActivity(null);
+    thinkingSinceRef.current = Date.now();
+    setThinkingClock({ since: Date.now(), ended: null });
+    // 新一轮回复重置为滚动跟随（对齐 ZCode：轮次切换重置跟随）。
+    followingRef.current = true;
+    setShowJump(false);
+    const controller = new AbortController();
+    abortRef.current = controller;
+    lastActivityRef.current = Date.now();
+    watchdogFiredRef.current = false;
+    try {
+      await streamSse(
+        "/api/kb-chat",
+        {
+          kbId: selectedKbId || kb.id,
+          // 正文只传问题本身：附件内容经 attachments 单独传递，由服务端决定归档/内联
+          message: question,
+          conversationId: conversationId ?? undefined,
+          // 执行权限：变更前确认 / 完全访问，服务端据此决定写入是走提案还是直接落盘
+          permission,
+          // 附件单独传递：服务端自动归档进知识库（大文件不内联），图片全量入索引且跨轮可读
+          attachments: attachList.length ? attachList.map((a) => ({ name: a.name, content: a.content })) : undefined,
+        },
+        {
+          onStart: (payload) => {
+            lastActivityRef.current = Date.now();
+            const data = payload as {
+              conversationId?: string;
+              hasRules?: boolean;
+              mode?: string;
+              skill?: string | null;
+            };
+            if (data.conversationId) {
+              setConversationId(data.conversationId);
+            }
+            if (typeof data.hasRules === "boolean") setHasRules(data.hasRules);
+            if (data.mode === "local") setVia("local");
+          },
+          onThinking: (text) => {
+            lastActivityRef.current = Date.now();
+            // 思考阶段：展示「正在思考…」，正文累积到折叠块，完成后可展开回看。
+            setThinking(true);
+            setToolActivity(null);
+            if (text) {
+              thinkingDraftRef.current += text;
+              setThinkingDraft(thinkingDraftRef.current);
+            }
+          },
+          onTool: (event) => {
+            lastActivityRef.current = Date.now();
+            setThinking(false);
+            setThinkingClock((c) => (c && c.ended == null ? { ...c, ended: Date.now() } : c));
+            if (event.phase === "start") {
+              const labels: Record<string, string> = {
+                kb_list: "正在查看知识库目录",
+                kb_read: "正在读取知识库文件",
+                kb_search: "正在检索知识库",
+                kb_propose_write: permission.mode === "yolo" ? "正在写入知识库" : "正在整理写入提案",
+                kb_propose_init: permission.mode === "yolo" ? "正在初始化知识库规则" : "正在生成初始化提案",
+              };
+              setToolActivity(labels[event.name] ?? `正在执行 ${event.name}`);
+            } else {
+              setToolActivity(null);
+            }
+          },
+          onProposal: (proposal) => {
+            // 同一路径的新提案会替换旧提案（服务端也会把旧提案标记为 superseded）。
+            setProposals((list) => [
+              ...list.filter((item) => item.id !== proposal.id && item.path !== proposal.path),
+              proposal,
+            ]);
+          },
+          onDelta: (text) => {
+            lastActivityRef.current = Date.now();
+            setThinking(false);
+            setThinkingClock((c) => (c && c.ended == null ? { ...c, ended: Date.now() } : c));
+            setToolActivity(null);
+            setMessages((m) => {
+              const copy = [...m];
+              copy[copy.length - 1] = { role: "assistant", text: copy[copy.length - 1].text + text };
+              return copy;
+            });
+          },
+          onError: (msg) => {
+            const finalize = finalizeThinking();
+            setMessages((m) => {
+              const copy = [...m];
+              const last = copy[copy.length - 1];
+              copy[copy.length - 1] = { ...last, text: msg || "请求失败", error: true, ...finalize };
+              return copy;
+            });
+          },
+          onDone: (payload) => {
+            setBusy(false);
+            setThinking(false);
+            setToolActivity(null);
+            const finalize = finalizeThinking();
+            const data = payload as {
+              via?: string;
+              skill?: string | null;
+              conversationId?: string;
+              mode?: string;
+              answer?: string;
+              proposals?: number;
+              proposalErrors?: Array<{ path: string; reason: string }>;
+            } | undefined;
+            // 写入提案全部未通过校验时明确提示，避免「模型说已提交、界面却什么都没有」的错觉。
+            if (data?.proposalErrors?.length && (data.proposals ?? 0) === 0) {
+              toast(`写入提案未生成：${data.proposalErrors[0].path}（${data.proposalErrors[0].reason}）`, "error");
+            }
+            if (data?.via) setVia(data.via);
+            if (data?.conversationId) {
+              setConversationId(data.conversationId);
+            }
+            setMessages((m) => {
+              const copy = [...m];
+              const last = copy[copy.length - 1];
+              // 失败消息保留错误态，不覆盖成「未返回内容」。
+              if (last.error) return copy;
+              copy[copy.length - 1] = {
+                ...last,
+                skill: data?.skill ?? last.skill,
+                via: data?.via,
+                // 服务端带回的最终答案是权威版本（流式增量可能只是模型的中间叙述）。
+                text: data?.answer?.trim() || last.text || "（未返回内容）",
+                ...finalize,
+              };
+              // 完全访问模式：本轮直接写入的记录追加为一条助手消息（服务端已持久化，刷新恢复后同样可见）。
+              const record = appliedRecordRef.current;
+              appliedRecordRef.current = null;
+              if (record) copy.push({ role: "assistant", text: record, createdAt: Date.now() });
+              return copy;
+            });
+          },
+          onApplied: (data) => {
+            appliedRecordRef.current = data.record;
+            toast(
+              data.synced
+                ? `已自动写入 ${data.applied.length} 个文件并同步知识库`
+                : `已写入 ${data.applied.length} 个文件，但同步失败：${data.error ?? "请稍后重试"}`,
+              data.synced ? "success" : "error",
+            );
+            window.dispatchEvent(new Event("tcs:kb-changed"));
+          },
+        },
+        controller.signal,
+      );
+    } catch (err) {
+      // 用户停止（对齐 ZCode Stop）：保留已生成内容并标注；其余异常按失败消息处理。
+      const aborted = (err as Error)?.name === "AbortError";
+      const finalize = finalizeThinking();
+      // 看门狗触发的中止（连接长时间无任何事件）：自动重试一次——截断本轮消息原样重发，
+      // 避免重复气泡与服务端重复落库；仅重试一次，第二次停滞仍按已停止收尾。
+      if (aborted && watchdogFiredRef.current && !autoRetriedRef.current) {
+        watchdogFiredRef.current = false;
+        autoRetriedRef.current = true;
+        retryCallRef.current = true;
+        toast("连接长时间无响应，自动重试一次", "info");
+        setMessages((m) => (m.length >= 2 ? m.slice(0, -2) : m));
+        void send(question, attachList.length ? attachList : undefined);
+        return;
+      }
+      setMessages((m) => {
+        const copy = [...m];
+        const last = copy[copy.length - 1];
+        copy[copy.length - 1] = aborted
+          ? { ...last, stopped: true, ...finalize }
+          : { ...last, text: (err as Error).message || "请求失败", error: true, ...finalize };
+        return copy;
+      });
+      // 看门狗触发的中止（区别于用户主动停止）：明确告知原因，避免误以为还在生成。
+      if (aborted && watchdogFiredRef.current) {
+        watchdogFiredRef.current = false;
+        toast("长时间无响应，已自动中断本轮回答；可点击消息下方的「重新生成」重试", "error");
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /** 停止生成（发送键状态机的 Stop 态 / Esc）：中止请求，已生成内容保留。 */
+  const stopGenerating = () => {
+    if (!busy) return;
+    abortRef.current?.abort();
+  };
+
+  /** 重新生成：截断「对应提问 → 该回复」的一段并按原文重发（对齐 ZCode 重试语义）。 */
+  const regenerateFrom = (assistantIdx: number) => {
+    if (busy || assistantIdx < 0 || messages[assistantIdx]?.role !== "assistant") return;
+    let userIdx = assistantIdx - 1;
+    while (userIdx >= 0 && messages[userIdx].role !== "user") userIdx--;
+    if (userIdx < 0) return;
+    const userText = messages[userIdx].text;
+    setMessages(messages.slice(0, userIdx));
+    void send(userText);
+  };
+
+  /** 复制消息正文，成功后按钮打勾 1.2s（对齐 ZCode CopyRowAction）。 */
+  const copyMessage = async (idx: number, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedIdx(idx);
+      setTimeout(() => setCopiedIdx((v) => (v === idx ? null : v)), 1200);
+    } catch {
+      toast("复制失败，请手动选择文本复制", "error");
+    }
+  };
+
+  // ---------- 历史会话：跨全部知识库的最近 10 条 / 恢复 / 置顶 / 重命名 / 删除 ----------
+
+  const loadHistory = async () => {
+    try {
+      const res = await fetch(`/api/kb-chat`, { cache: "no-store" });
+      const data = await res.json();
+      setHistory(Array.isArray(data?.conversations) ? data.conversations : []);
+    } catch {
+      /* 列表加载失败不打扰主流程 */
+    }
+  };
+
+  const toggleHistory = () => {
+    const next = !historyOpen;
+    setHistoryOpen(next);
+    setRenaming(null);
+    if (next) void loadHistory();
+  };
+
+  /** 打开历史会话：同库就地恢复；首页入口或跨库会话跳转到对应知识库对话页并带 conv 参数自动恢复。 */
+  const openConversation = (item: KbHistoryItem) => {
+    if (entryOnly || !kb || item.kb_id !== kb.id) {
+      setHistoryOpen(false);
+      router.push(`/knowledge-base/chat?kb=${encodeURIComponent(item.kb_id)}&conv=${encodeURIComponent(item.conversation_id)}`);
+      return;
+    }
+    void restoreConversation(item.conversation_id);
+  };
+
+  /** 恢复历史会话：拉取整段消息与未确认提案，继续以原 conversationId 追问。 */
+  const restoreConversation = async (id: string) => {
+    if (busy) return;
+    setHistoryOpen(false);
+    try {
+      const res = await fetch(`/api/kb-chat?conversationId=${encodeURIComponent(id)}`, { cache: "no-store" });
+      if (!res.ok) throw new Error("会话加载失败");
+      const data = (await res.json()) as {
+        messages?: Array<{ role: string; content: string; created_at: string }>;
+        proposals?: Array<{
+          id: string;
+          path: string;
+          mode: string;
+          reason?: string | null;
+          content: string;
+          base_content?: string | null;
+          status: string;
+        }>;
+      };
+      const rows = (data.messages ?? []).filter((r) => r.role === "user" || r.role === "assistant");
+      setMessages(
+        rows.map((r) => ({
+          role: r.role as Msg["role"],
+          text: r.content,
+          skill,
+          createdAt: parseDbTime(r.created_at),
+        })),
+      );
+      setProposals(
+        (data.proposals ?? [])
+          .filter((p) => p.status === "pending")
+          .map((p) => ({
+            id: p.id,
+            path: p.path,
+            mode: p.mode as SseProposal["mode"],
+            reason: p.reason ?? null,
+            content: p.content,
+            truncated: false,
+            baseContent: p.base_content ?? null,
+          })),
+      );
+      setConversationId(id);
+      setVia(null);
+      setApplyError(null);
+      followingRef.current = true;
+      setShowJump(false);
+    } catch (err) {
+      toast((err as Error).message || "会话恢复失败", "error");
+    }
+  };
+
+  const deleteConversation = async (id: string) => {
+    if (!window.confirm("确定删除该会话？消息与写入提案记录将一并删除，且不可恢复。")) return;
+    try {
+      const res = await fetch(`/api/kb-chat?conversationId=${encodeURIComponent(id)}`, { method: "DELETE" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error || "删除失败");
+      setHistory(Array.isArray(data?.conversations) ? data.conversations : []);
+      if (id === conversationId) newConversation();
+    } catch (err) {
+      toast((err as Error).message || "删除失败", "error");
+    }
+  };
+
+  /** 置顶 / 重命名共用：PATCH 后用服务端返回的最新列表刷新。 */
+  const patchConversation = async (body: { conversationId: string; action: "pin" | "rename"; pinned?: boolean; title?: string }) => {
+    try {
+      const res = await fetch("/api/kb-chat", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error || "操作失败");
+      setHistory(Array.isArray(data?.conversations) ? data.conversations : []);
+      return true;
+    } catch (err) {
+      toast((err as Error).message || "操作失败", "error");
+      return false;
+    }
+  };
+
+  const togglePin = (item: KbHistoryItem) =>
+    void patchConversation({ conversationId: item.conversation_id, action: "pin", pinned: !item.pinned });
+
+  const commitRename = async () => {
+    if (!renaming) return;
+    const title = renaming.title.trim();
+    const current = history.find((h) => h.conversation_id === renaming.id);
+    if (!title || title === current?.title) {
+      setRenaming(null);
+      return;
+    }
+    if (await patchConversation({ conversationId: renaming.id, action: "rename", title })) setRenaming(null);
+  };
+
+  /** 历史条目：标题 / 所属知识库 / 条数时间 + 置顶、重命名、删除操作；两处下拉共用。 */
+  const renderHistoryItem = (item: KbHistoryItem) => {
+    const editing = renaming?.id === item.conversation_id;
+    return (
+      <div
+        key={item.conversation_id}
+        className={`kb-history-item${item.conversation_id === conversationId ? " active" : ""}${item.pinned ? " pinned" : ""}`}
+      >
+        {editing ? (
+          <div className="kb-history-main">
+            <input
+              className="kb-history-rename-input"
+              value={renaming.title}
+              maxLength={100}
+              autoFocus
+              aria-label="会话名称"
+              onChange={(e) => setRenaming({ id: item.conversation_id, title: e.target.value })}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void commitRename();
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  setRenaming(null);
+                }
+              }}
+              onBlur={() => void commitRename()}
+            />
+            <span className="kb-history-meta">Enter 保存 · Esc 取消</span>
+          </div>
+        ) : (
+          <button
+            type="button"
+            className="kb-history-main"
+            title={item.title}
+            onClick={() => openConversation(item)}
+          >
+            <span className="kb-history-title">
+              {item.pinned && <span className="kb-history-pin-mark" aria-label="已置顶">置顶</span>}
+              {item.title}
+            </span>
+            <span className="kb-history-meta">
+              {item.kb_name} · {item.message_count} 条 · {formatHistoryTime(item.last_active_at)}
+            </span>
+          </button>
+        )}
+        {!editing && (
+          <div className="kb-history-ops">
+            <button
+              type="button"
+              className={`kb-history-op${item.pinned ? " on" : ""}`}
+              aria-label={item.pinned ? "取消置顶" : "置顶"}
+              title={item.pinned ? "取消置顶" : "置顶"}
+              onClick={() => togglePin(item)}
+            >
+              <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M3 2.5h10M8 13.5V6M5 8.5 8 5.5l3 3" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              className="kb-history-op"
+              aria-label="重命名"
+              title="重命名"
+              onClick={() => setRenaming({ id: item.conversation_id, title: item.title })}
+            >
+              <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M10.5 2.5l3 3L6 13H3v-3l7.5-7.5z" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              className="kb-history-op kb-history-del"
+              aria-label="删除会话"
+              title="删除会话"
+              onClick={() => void deleteConversation(item.conversation_id)}
+            >
+              <NavIcon name="x" size={13} />
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  /** 消息区滚动落点裁决：离底 48px 内视为跟随，否则停止跟随并显示回底按钮。 */
+  const onThreadScroll = () => {
+    const el = threadRef.current;
+    if (!el) return;
+    const near = el.scrollHeight - el.scrollTop - el.clientHeight <= 48;
+    followingRef.current = near;
+    setShowJump(!near);
+  };
+
+  /** 回到底部：恢复跟随并平滑滚到底。 */
+  const jumpToBottom = () => {
+    const el = threadRef.current;
+    followingRef.current = true;
+    setShowJump(false);
+    el?.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+  };
+
+  // 写入授权快捷键（对齐 ZCode 数字键选择）：1 允许 / 2 拒绝；生成中与写入中不响应。
+  useEffect(() => {
+    if (!proposals.length || busy || applying) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "1") {
+        e.preventDefault();
+        void applyProposals();
+      } else if (e.key === "2") {
+        e.preventDefault();
+        void rejectProposals();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [proposals.length, busy, applying, conversationId]);
+
+  const applyProposals = async () => {
+    if (!conversationId || !proposals.length || applying) return;
+    setApplying(true);
+    setApplyError(null);
+    try {
+      const res = await fetch("/api/kb-chat/apply", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ conversationId }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        applied?: Array<{ path: string }>;
+        conflicts?: Array<{ path: string; reason: string }>;
+        record?: string;
+      };
+      if (!res.ok) {
+        const conflictPaths = (data.conflicts ?? []).map((item) => item.path).join("、");
+        setApplyError(conflictPaths ? `${data.error || "写入失败"}：${conflictPaths}` : data.error || "写入失败");
+        // 冲突提案已被服务端标记为不可应用；已写入但同步失败时文件也已落盘，两种情况都不应重复提交。
+        if (data.conflicts?.length || data.applied?.length) {
+          setProposals([]);
+          if (data.applied?.length) window.dispatchEvent(new Event("tcs:kb-changed"));
+        }
+        return;
+      }
+      toast(`已写入 ${data.applied?.length ?? 0} 个文件并同步知识库`, "success");
+      setProposals([]);
+      // 把写入结果作为一条助手消息追加进对话，让「同意 → 落盘」在会话里有可见记录。
+      if (data.record) {
+        setMessages((m) => [...m, { role: "assistant", text: data.record as string, createdAt: Date.now() }]);
+      }
+      window.dispatchEvent(new Event("tcs:kb-changed"));
+    } catch (err) {
+      setApplyError((err as Error).message || "写入失败");
+    } finally {
+      setApplying(false);
+    }
+  };
+
+  const rejectProposals = async () => {
+    if (!conversationId || !proposals.length || applying) return;
+    setApplying(true);
+    setApplyError(null);
+    try {
+      await fetch("/api/kb-chat/reject", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ conversationId }),
+      });
+      setProposals([]);
+      toast("已取消本次写入", "info");
+    } catch (err) {
+      setApplyError((err as Error).message || "取消失败");
+    } finally {
+      setApplying(false);
+    }
+  };
+
+  const switchModel = async (id: string) => {
+    try {
+      await setActiveModelAction(id);
+      setModels(await fetchModelsAction());
+      toast("模型已切换", "success");
+    } catch (err) {
+      toast((err as Error).message || "切换失败", "error");
+    }
+  };
+
+  const pickFolderAndConfirm = async () => {
+    if (pickingFolder) return;
+    setKbMenuOpen(false);
+    setKbQuery("");
+    setPickingFolder(true);
+    try {
+      const picked = await pickKnowledgeBaseFolderAction();
+      if (picked.kind === "existing") {
+        // 路径已绑定知识库：本次会话直接引用，不新建。
+        const options = await fetchKnowledgeOptionsAction();
+        setKbOptions(options);
+        setSelectedKbId(picked.id);
+        toast(`已引用现有知识库「${picked.name}」`, "success");
+        if (!entryOnly && kb && picked.id !== kb.id) {
+          router.push(`/knowledge-base/chat?kb=${encodeURIComponent(picked.id)}`);
+        }
+        return;
+      }
+      // 新路径：校验通过后弹出确认框；确认后才真正创建空知识库。
+      setConfirmFolder(picked);
+    } catch (err) {
+      const msg = (err as Error).message || "选择文件夹失败";
+      toast(msg, msg === "已取消选择" ? "info" : "error");
+    } finally {
+      setPickingFolder(false);
+    }
+  };
+
+  const confirmCreateKnowledgeBase = async () => {
+    const target = confirmFolder;
+    if (!target || creatingKb) return;
+    setCreatingKb(true);
+    try {
+      const created = await createKnowledgeBaseFromFolderAction(target.path);
+      setConfirmFolder(null);
+      const options = await fetchKnowledgeOptionsAction();
+      setKbOptions(options);
+      setSelectedKbId(created.id);
+      window.dispatchEvent(new Event("tcs:kb-changed"));
+      toast(
+        created.createdFile
+          ? `知识库「${created.name}」已创建，并写入载体文件 ${created.createdFile}`
+          : `知识库「${created.name}」已创建`,
+        "success",
+      );
+      if (!entryOnly && kb && created.id !== kb.id) {
+        router.push(`/knowledge-base/chat?kb=${encodeURIComponent(created.id)}`);
+      }
+    } catch (err) {
+      toast((err as Error).message || "创建失败", "error");
+    } finally {
+      setCreatingKb(false);
+    }
+  };
+
+  const composer = (
+    <div className="welcome-inner">
+      <div className="welcome-shell">
+        <div className="welcome-box-head">
+          <div className="kb-chip-switch" ref={kbMenuRef}>
+            <button
+              type="button"
+              className={`welcome-task kb-chat-chip${selectedKbName ? "" : " placeholder"}${kbMenuOpen ? " open" : ""}`}
+              onClick={() => {
+                setKbMenuOpen((v) => !v);
+                setKbQuery("");
+              }}
+              title={selectedKbName || "选择知识库"}
+              aria-haspopup="listbox"
+              aria-expanded={kbMenuOpen}
+            >
+              <NavIcon name="knowledge" size={16} />
+              <span className="welcome-task-name">{selectedKbName || "选择知识库"}</span>
+              <span className="kb-chip-caret" aria-hidden><NavIcon name="chevron-left" size={16} /></span>
+            </button>
+            {kbMenuOpen && (
+              <div className="kb-chip-menu" role="listbox" aria-label="选择知识库">
+                <div className="kb-chip-search">
+                  <NavIcon name="search" size={14} />
+                  <input
+                    autoFocus
+                    className="kb-chip-search-input"
+                    placeholder="搜索知识库"
+                    aria-label="搜索知识库"
+                    value={kbQuery}
+                    onChange={(e) => setKbQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") {
+                        setKbMenuOpen(false);
+                      } else if (e.key === "Enter" && filteredKbOptions.length === 1) {
+                        e.preventDefault();
+                        chooseKb(filteredKbOptions[0].id);
+                      }
+                    }}
+                  />
+                </div>
+                {filteredKbOptions.map((option) => (
+                  <button
+                    key={option.id}
+                    type="button"
+                    role="option"
+                    aria-selected={option.id === selectedKbId}
+                    className={`skill-menu-item${option.id === selectedKbId ? " active" : ""}`}
+                    onClick={() => chooseKb(option.id)}
+                  >
+                    <span className="check" aria-hidden>{option.id === selectedKbId ? <NavIcon name="check" size={13} /> : null}</span>
+                    <span className="skill-menu-main">
+                      <span className="skill-menu-name">{option.name}</span>
+                      <span className="skill-menu-desc">
+                        {option.project_name ? `关联项目：${option.project_name}` : "全局知识"}
+                      </span>
+                    </span>
+                  </button>
+                ))}
+                {!filteredKbOptions.length && (
+                  <div className="skill-menu-empty">{kbOptions.length ? "无匹配知识库" : "暂无知识库"}</div>
+                )}
+                {entryOnly && selectedKbId && (
+                  <button
+                    type="button"
+                    className="kb-chip-clear"
+                    onClick={() => {
+                      setSelectedKbId("");
+                      setKbQuery("");
+                      setKbMenuOpen(false);
+                    }}
+                  >
+                    清除选择
+                  </button>
+                )}
+                {/* 固定在枚举末尾的新建入口：吊起原生文件管理器选择/新建文件夹 */}
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={false}
+                  className="kb-chip-init"
+                  disabled={pickingFolder}
+                  onClick={() => void pickFolderAndConfirm()}
+                >
+                  <NavIcon name="folder" size={14} />
+                  <span>{pickingFolder ? "正在打开文件夹选择器…" : "选择文件夹"}</span>
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+        <div
+          className={`welcome-box${dragOver ? " is-dragover" : ""}`}
+          onDragOver={(e) => {
+            if (e.dataTransfer?.types?.includes("Files")) {
+              e.preventDefault();
+              setDragOver(true);
+            }
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragOver(false);
+          }}
+          onDrop={(e) => {
+            if (e.dataTransfer?.files?.length) {
+              e.preventDefault();
+              acceptFiles(e.dataTransfer.files);
+            }
+            setDragOver(false);
+          }}
+        >
+          {/* 附件条（对齐 ZCode）：图片缩略块 + 文件 chip，逐文件展示解析状态，悬停移除、失败重试 */}
+          {attachItems.length > 0 && (
+            <div className="kb-attach-bar" role="list" aria-label="附件">
+              {attachItems
+                .filter((item) => item.objectUrl)
+                .map((item) => (
+                  <span key={item.id} className={`kb-att-tile${item.status === "failed" ? " failed" : ""}`} role="listitem">
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src={item.objectUrl} alt={item.name} />
+                    {item.status === "parsing" && <span className="kb-att-tile-mask" aria-hidden />}
+                    {item.status === "failed" && <span className="kb-att-tile-fail" role="alert">!</span>}
+                    <button
+                      type="button"
+                      className="kb-att-remove"
+                      aria-label="移除附件"
+                      title="移除附件"
+                      onClick={() => removeAttachment(item.id)}
+                    >
+                      <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" aria-hidden="true" focusable="false">
+                        <path d="M18 6 6 18M6 6l12 12" />
+                      </svg>
+                    </button>
+                  </span>
+                ))}
+              {attachItems
+                .filter((item) => !item.objectUrl)
+                .map((item) => {
+                  return (
+                    <span
+                      key={item.id}
+                      className={`kb-att-chip${item.status === "failed" ? " failed" : ""}${item.warnings.length ? " has-warning" : ""}`}
+                      role="listitem"
+                      title={item.status === "parsing" ? `解析中 · ${item.progressText ?? ""}` : item.error ?? item.warnings.join("\n") ?? item.name}
+                    >
+                      {/* 整块可点：点击查看解析后的全文（不单独占「查看」按钮） */}
+                      <button
+                        type="button"
+                        className="kb-att-main"
+                        aria-label={`查看附件 ${item.name}`}
+                        disabled={item.status !== "ready"}
+                        onClick={() => setPreviewKbAttach(item)}
+                      >
+                        {item.status === "parsing" && <span className="welcome-chip-spinner" aria-hidden />}
+                        <span className="kb-att-info">
+                          <span className="kb-att-name">{item.name}</span>
+                          <span className={`kb-att-status${item.status === "failed" ? " error" : ""}`}>
+                            {item.status === "parsing" ? "解析中" : item.status === "failed" ? "解析失败" : item.warnings.length ? "已解析（有提醒）" : "解析完成"}
+                          </span>
+                        </span>
+                      </button>
+                      {item.status === "failed" && (
+                        <button
+                          type="button"
+                          className="kb-att-retry"
+                          aria-label="重试解析"
+                          title={`重试：${item.error ?? ""}`}
+                          onClick={() => retryAttachment(item)}
+                        >
+                          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+                            <path d="M3 12a9 9 0 0 1 15-6.7L21 8" />
+                            <path d="M21 3v5h-5" />
+                            <path d="M21 12a9 9 0 0 1-15 6.7L3 16" />
+                            <path d="M3 21v-5h5" />
+                          </svg>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="kb-att-remove"
+                        aria-label="移除附件"
+                        title="移除附件"
+                        onClick={() => removeAttachment(item.id)}
+                      >
+                        <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" aria-hidden="true" focusable="false">
+                          <path d="M18 6 6 18M6 6l12 12" />
+                        </svg>
+                      </button>
+                    </span>
+                  );
+                })}
+            </div>
+          )}
+          <textarea
+            ref={inputRef}
+            className="welcome-input"
+            autoFocus
+            placeholder="请输入你的问题，例如：这个知识库包含哪些登录相关的测试点？"
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onCompositionStart={() => setComposing(true)}
+            onCompositionEnd={() => setComposing(false)}
+            onPaste={(e) => {
+              // 粘贴文件（截图等）直接转为附件（对齐 ZCode）。
+              if (e.clipboardData?.files?.length) {
+                e.preventDefault();
+                acceptFiles(e.clipboardData.files);
+              }
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                // 输入法组合中的 Enter 仅确认候选词（部分平台 isComposing 会过早变回 false，本地状态兜底）。
+                if (composing || e.nativeEvent.isComposing) return;
+                e.preventDefault();
+                launchOrSend();
+              } else if (e.key === "Escape" && busy) {
+                // 生成中按 Esc 停止（对齐 ZCode 全局 Esc → Stop）。
+                e.preventDefault();
+                stopGenerating();
+              }
+            }}
+          />
+          <div className="welcome-box-foot has-attach">
+            <div className="welcome-foot-left">
+              {/* Lucian #011 径向上传菜单：四类入口预过滤 accept，选中即打开对应文件选择器 */}
+              <RadialAttachFab
+                actions={KB_ATTACH_ACTIONS}
+                disabled={busy}
+                tip="上传文件（PDF / Word / PPT / Excel / 图片 / 文本），支持多选、拖拽与粘贴"
+                onPick={(accept) => {
+                  // 按入口同步改写隐藏 input 的 accept 再触发点击；拖拽 / 粘贴路径不受影响
+                  const input = fileRef.current;
+                  if (!input) return;
+                  input.accept = accept;
+                  input.click();
+                }}
+              />
+              <input
+                ref={fileRef}
+                type="file"
+                hidden
+                multiple
+                accept={UPLOAD_ACCEPT}
+                onChange={(e) => {
+                  acceptFiles(e.target.files);
+                  // 允许再次选择同一批文件
+                  if (fileRef.current) fileRef.current.value = "";
+                }}
+              />
+              {/* 执行权限（对齐 ZCode）：仅单库本地 wiki 的主脑技能会写文件；首页入口沿用到对话页 */}
+              {(entryOnly || skill === "ai-knowledge-base") && (
+                <PermissionModeSwitch
+                  value={permission}
+                  onChange={setPermission}
+                  disabled={busy}
+                  descriptions={{
+                    build: "写入知识库前先问我，确认后才落盘。",
+                    yolo: "写入直接落盘并同步，减少确认次数。",
+                  }}
+                />
+              )}
+            </div>
+            <div className="welcome-foot-right">
+            {/* 模型选择（对齐 ZCode ModelConfigSelect），与用例生成输入框共用 */}
+            <ModelPicker models={models} onSwitch={switchModel} />
+            {busy ? (
+              <button
+                type="button"
+                className="welcome-send stop"
+                aria-label="停止生成"
+                title="停止生成（Esc）"
+                onClick={stopGenerating}
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false">
+                  <rect x="6" y="6" width="12" height="12" rx="2" />
+                </svg>
+              </button>
+            ) : (
+              <button
+                className="welcome-send"
+                aria-label="发送"
+                title={
+                  entryOnly && !selectedKbId
+                    ? "请先选择知识库，再开始对话"
+                    : attachmentsBlocked
+                      ? "附件解析完成前不可发送（失败的可移除或重试）"
+                      : "发送"
+                }
+                disabled={(!input.trim() && attachItems.length === 0) || attachmentsBlocked || (entryOnly && !selectedKbId)}
+                onClick={launchOrSend}
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+                  <path d="M12 19V5" />
+                  <path d="m5 12 7-7 7 7" />
+                </svg>
+              </button>
+            )}
+            </div>
+          </div>
+        </div>
+      </div>
+      <div className="kb-chat-hint">
+        Enter 发送 · Shift+Enter 换行
+        {via && <span className={`kb-chat-via${via.startsWith("pi:") ? " pi" : ""}`}>{channelLabel(via)}</span>}
+      </div>
+    </div>
+  );
+
+  return (
+    <div className={`page kb-chat-page${messages.length === 0 && !entryOnly ? " is-welcome" : ""}`}>
+      {/* 首页入口模式：右上角常驻「历史会话」，展示全部知识库最近 10 条会话 */}
+      {entryOnly && (
+        <div className="kb-history kb-entry-history" ref={historyRef}>
+          <button
+            type="button"
+            className="kb-chat-new kb-entry-history-btn"
+            onClick={toggleHistory}
+            disabled={busy}
+            aria-haspopup="menu"
+            aria-expanded={historyOpen}
+          >
+            历史会话
+          </button>
+          {historyOpen && (
+            <div className="kb-history-menu" role="menu" aria-label="历史会话">
+              <div className="kb-history-head">最近会话（全部知识库，最多保留 10 条）</div>
+              {history.length === 0 && <div className="kb-history-empty">暂无历史会话</div>}
+              {history.map(renderHistoryItem)}
+            </div>
+          )}
+        </div>
+      )}
+      <div className="kb-chat-top">
+        <Link className="kb-chat-back" href="/knowledge-base">返回首页</Link>
+        <span className="kb-chat-top-name" title={kb.name}>{kb.name}</span>
+        <span className="badge plain">{kb.category === "online" ? "在线知识库" : "本地 Wiki"}</span>
+        <span className="kb-chat-top-meta">关联项目：{kb.project_name ?? "全局知识"}</span>
+        <div className="kb-chat-top-actions">
+          {skill === "ai-knowledge-base" && (messages.length > 0 || proposals.length > 0) && (
+            <button type="button" className="kb-chat-new" onClick={newConversation} disabled={busy}>
+              新对话
+            </button>
+          )}
+          {skill === "ai-knowledge-base" && (
+            <div className="kb-history" ref={historyRef}>
+            <button
+              type="button"
+              className="kb-chat-new"
+              onClick={toggleHistory}
+              disabled={busy}
+              aria-haspopup="menu"
+              aria-expanded={historyOpen}
+            >
+              历史会话
+            </button>
+            {historyOpen && (
+              <div className="kb-history-menu" role="menu" aria-label="历史会话">
+                <div className="kb-history-head">最近会话（全部知识库，最多保留 10 条）</div>
+                {history.length === 0 && <div className="kb-history-empty">暂无历史会话</div>}
+                {history.map(renderHistoryItem)}
+              </div>
+            )}
+          </div>
+          )}
+        </div>
+      </div>
+
+      {messages.length === 0 ? (
+        <div className="welcome kb-chat-welcome">
+          <div className="kb-welcome-title">
+            <h2 className="welcome-title">{skill === "ai-knowledge-base" ? "知识库·对话" : "知识库问答"}</h2>
+            <span className="kb-help" tabIndex={0} aria-label="知识库问答说明">
+              <span aria-hidden>?</span>
+              <span className="kb-help-tip" role="tooltip">
+                {skill === "ai-knowledge-base"
+                  ? permission.mode === "yolo"
+                    ? "按知识库的 CLAUDE.md / README.md 规则检索与写作；完全访问模式下写入直接落盘并同步。"
+                    : "按知识库的 CLAUDE.md / README.md 规则检索与写作；写入会先提交提案，确认后才落盘。"
+                  : "基于所选知识库的内容回答问题；未选择知识库时使用全部知识库，回答仅依据知识库内容。"}
+              </span>
+            </span>
+          </div>
+          {skill === "ai-knowledge-base" && hasRules === false && (
+            <div className="kb-init-callout">
+              <div>
+                <b>该知识库尚未初始化规则</b>
+                <p>生成 CLAUDE.md 与 README.md 后，检索和写入才会遵循库内规则。</p>
+              </div>
+              <button
+                type="button"
+                className="btn primary sm"
+                disabled={busy}
+                onClick={() => void send(INIT_PROMPT)}
+              >
+                {permission.mode === "yolo" ? "直接初始化" : "生成初始化提案"}
+              </button>
+            </div>
+          )}
+          {composer}
+          <div className="kb-chat-suggestions">
+            {suggestions.map((q) => (
+              <button
+                key={q}
+                type="button"
+                className="kb-suggestion"
+                onClick={() => {
+                  // 对齐 ZCode 建议点击即触发；首页入口仍先填充（发送前还需选择知识库）。
+                  if (entryOnly) {
+                    setInput(q);
+                    inputRef.current?.focus();
+                  } else {
+                    void send(q);
+                  }
+                }}
+              >
+                {q}
+              </button>
+            ))}
+          </div>
+        </div>
+      ) : (
+        <>
+          <div className="kb-chat-main-wrap">
+            <div className="kb-chat-main" ref={threadRef} onScroll={onThreadScroll}>
+              <div
+                className="kb-chat-thread"
+                onClick={(e) => {
+                  // 回答中的图片点击放大（事件委托：Markdown 渲染的 <img> 无需逐个绑定）。
+                  const img = (e.target as HTMLElement).closest(".msg.assistant .md img");
+                  if (img instanceof HTMLImageElement) setZoomImage({ src: img.src, alt: img.alt });
+                }}
+              >
+                {messages.map((m, i) => {
+                  const isLast = i === messages.length - 1;
+                  const streamingTurn = busy && isLast;
+                  const liveThinking = streamingTurn && thinkingClock != null;
+                  const thinkingElapsed = thinkingClock
+                    ? Math.max(1, Math.round(((thinkingClock.ended ?? nowMs) - thinkingClock.since) / 1000))
+                    : 0;
+                  return (
+                    <div key={i} className={`msg ${m.role}`}>
+                      <div className="avatar">{m.role === "user" ? "我" : "AI"}</div>
+                      {m.role === "assistant" ? (
+                        <div className="kb-msg-body">
+                          {/* 完成态不展示 Skill / 模型通道元信息；仅在失败、停止或生成中时显示状态行 */}
+                          {/* 元信息行仅在失败 / 已停止时显示；进行状态由「思考」扫光与打字动画承载 */}
+                          {(m.error || m.stopped) && (
+                            <div className="kb-msg-meta">
+                              {m.error && <span className="kb-msg-channel error">回答失败</span>}
+                              {m.stopped && <span className="kb-msg-channel">已停止</span>}
+                            </div>
+                          )}
+                          {(m.thinking || liveThinking) && (
+                            <details className={`kb-thinking${thinking && liveThinking ? " active" : ""}`}>
+                              <summary>
+                                {/* 对齐 ZCode ReasoningTrigger：脑图标 + 「思考 · 持续了 N 秒」+ 右侧悬停显现箭头 */}
+                                <svg className="kb-thinking-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+                                  <path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z" />
+                                  <path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z" />
+                                  <path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4" />
+                                  <path d="M17.599 6.5a3 3 0 0 0 .399-1.375" />
+                                  <path d="M6.003 5.125A3 3 0 0 0 6.401 6.5" />
+                                  <path d="M3.477 10.896a4 4 0 0 1 .585-.396" />
+                                  <path d="M19.938 10.5a4 4 0 0 1 .585.396" />
+                                  <path d="M6 18a4 4 0 0 1-1.967-.516" />
+                                  <path d="M19.967 17.484A4 4 0 0 1 18 18Z" />
+                                </svg>
+                                {thinking && liveThinking ? (
+                                  <span className="kb-thinking-shimmer">正在思考</span>
+                                ) : (
+                                  <span className="kb-thinking-label">
+                                    <span className="kb-thinking-strong">思考</span>
+                                    <span className="kb-thinking-sep">·</span>
+                                    <span>持续了 {m.thinkingSeconds ?? thinkingElapsed} 秒</span>
+                                  </span>
+                                )}
+                                {/* 未展开时单行展示最新思考（对齐 ZCode 折叠态尾行预览） */}
+                                <span className="kb-thinking-preview">
+                                  {thinkingTail(liveThinking && !m.thinking ? thinkingDraft : (m.thinking ?? ""))}
+                                </span>
+                                <svg className="kb-thinking-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+                                  <path d="m9 18 6-6-6-6" />
+                                </svg>
+                              </summary>
+                              <pre className="kb-thinking-pre">
+                                {liveThinking && !m.thinking ? thinkingDraft : (m.thinking ?? "")}
+                              </pre>
+                            </details>
+                          )}
+                          {(() => {
+                            // 过程提示 vs 最终正文：流式期间标记前文字作为过程提示（弱化样式，完成即隐藏）。
+                            const { process: processText, body: bodyText } = splitFinalMark(m.text, streamingTurn);
+                            return (
+                              <div className={`bubble${m.error ? " error" : ""}`}>
+                                {streamingTurn && processText && (
+                                  <div className="kb-msg-process" role="status">{processText}</div>
+                                )}
+                                {bodyText ? (
+                                  <>
+                                    <Markdown source={bodyText} />
+                                    {/* 生成中：正文末尾换行追加打字动画，完成后自动消失（对齐 ZCode 流式光标） */}
+                                    {streamingTurn && !m.stopped && (
+                                      <span className="kb-bubble-loading" aria-label="正在生成回答">
+                                        <span className="kb-typing">
+                                          <span /><span /><span />
+                                        </span>
+                                      </span>
+                                    )}
+                                  </>
+                                ) : m.stopped ? (
+                                  <span className="kb-msg-stopped">（已停止）</span>
+                                ) : streamingTurn ? (
+                                  <span className="kb-typing" aria-label="正在生成回答">
+                                    <span /><span /><span />
+                                  </span>
+                                ) : null}
+                              </div>
+                            );
+                          })()}
+                          {!busy && m.text && (
+                            // 消息操作栏（对齐 ZCode ConversationRowView）：悬停显现，复制/重新生成/时间戳。
+                            <div className="kb-msg-actions">
+                              <button
+                                type="button"
+                                className={`kb-msg-action${copiedIdx === i ? " copied" : ""}`}
+                                title={copiedIdx === i ? "已复制" : "复制"}
+                                aria-label="复制"
+                                onClick={() => void copyMessage(i, m.text)}
+                              >
+                                {copiedIdx === i ? (
+                                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+                                    <path d="M20 6 9 17l-5-5" />
+                                  </svg>
+                                ) : (
+                                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+                                    <rect width="14" height="14" x="8" y="8" rx="2" />
+                                    <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+                                  </svg>
+                                )}
+                              </button>
+                              {isLast && (
+                                <button
+                                  type="button"
+                                  className="kb-msg-action"
+                                  title={m.error ? "重试" : "重新生成"}
+                                  aria-label={m.error ? "重试" : "重新生成"}
+                                  onClick={() => regenerateFrom(i)}
+                                >
+                                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+                                    <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" />
+                                    <path d="M21 3v5h-5" />
+                                    <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" />
+                                    <path d="M8 16H3v5" />
+                                  </svg>
+                                </button>
+                              )}
+                              {m.createdAt != null && <span className="kb-msg-time">{formatMsgTime(m.createdAt)}</span>}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <>
+                          <div className="bubble">{m.text}</div>
+                          {m.attachments?.length ? (
+                            <div className="kb-msg-attachments">
+                              {m.attachments.map((name) => (
+                                <span key={name} className="kb-msg-att-pill" title={name}>
+                                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+                                    <path d="M20.4 11.6 12.6 19.4a5 5 0 0 1-7.1-7.1l8.6-8.6a3.35 3.35 0 0 1 4.7 4.7l-8.5 8.5a1.7 1.7 0 0 1-2.4-2.4l7.8-7.8" />
+                                  </svg>
+                                  <span className="kb-msg-att-name">{name}</span>
+                                </span>
+                              ))}
+                            </div>
+                          ) : null}
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+            {showJump && (
+              <button type="button" className="kb-chat-jump" aria-label="回到底部" onClick={jumpToBottom}>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+                  <path d="M12 5v14" />
+                  <path d="m19 12-7 7-7-7" />
+                </svg>
+                回到底部
+              </button>
+            )}
+          </div>
+          {proposals.length > 0 && (
+            <section className="kb-perm" aria-label="待确认写入">
+              {/* 对齐 ZCode PermissionDialog：卡片头部「需要权限」+ 来源徽章，正文为工具调用预览，底部编号选项 */}
+              <header className="kb-perm-head">
+                <b>需要权限</b>
+                <span className="kb-perm-badge">知识库写入 · ai-knowledge-base</span>
+              </header>
+              <div className="kb-perm-await">
+                等待确认 · {proposals.length} 个文件，确认后才会写入知识库目录并同步 Wiki 页面与检索索引
+              </div>
+              {applyError && <div className="kb-proposal-error">{applyError}</div>}
+              <div className="kb-proposal-list">
+                {proposals.map((proposal) => (
+                  <details className="kb-proposal-card" key={proposal.id} open={proposals.length === 1}>
+                    <summary>
+                      <span className="kb-proposal-caret" aria-hidden><NavIcon name="chevron-right" size={12} /></span>
+                      <span className={`kb-proposal-mode ${proposal.mode}`}>{proposalModeLabel(proposal.mode)}</span>
+                      <span className="kb-proposal-path">{proposal.path}</span>
+                      {proposal.reason && <span className="kb-proposal-reason">{proposal.reason}</span>}
+                    </summary>
+                    <div className="kb-proposal-body">
+                      {proposal.baseContent && (
+                        <div className="kb-proposal-section">
+                          <div className="kb-proposal-label">当前内容</div>
+                          <pre className="kb-proposal-pre">{proposal.baseContent}</pre>
+                        </div>
+                      )}
+                      <div className="kb-proposal-section">
+                        <div className="kb-proposal-label">写入后内容</div>
+                        <pre className="kb-proposal-pre">{proposal.content}</pre>
+                      </div>
+                      {proposal.truncated && (
+                        <div className="kb-proposal-note">预览仅显示前 60000 字符；实际写入以服务端提案为准。</div>
+                      )}
+                    </div>
+                  </details>
+                ))}
+              </div>
+              <div className="kb-perm-options" role="listbox" aria-label="写入授权选项">
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={false}
+                  className="kb-perm-option"
+                  onClick={() => void applyProposals()}
+                  disabled={applying}
+                >
+                  <span className="kb-perm-idx" aria-hidden>1.</span>
+                  <span className="kb-perm-option-text">
+                    <b>{applying ? "写入中…" : "允许"}</b>
+                    <span>仅允许这一次，写入 {proposals.length} 个文件并同步知识库</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={false}
+                  className="kb-perm-option is-danger"
+                  onClick={() => void rejectProposals()}
+                  disabled={applying}
+                >
+                  <span className="kb-perm-idx" aria-hidden>2.</span>
+                  <span className="kb-perm-option-text">
+                    <b>拒绝</b>
+                    <span>这次先拒绝，可让模型重新整理提案</span>
+                  </span>
+                </button>
+              </div>
+              <div className="kb-perm-hint">使用 1 / 2 数字键或点击选择</div>
+            </section>
+          )}
+          <div className="kb-chat-composer">{composer}</div>
+        </>
+      )}
+
+      {/* 回答内图片放大预览 */}
+      <Modal
+        open={Boolean(zoomImage)}
+        title={zoomImage?.alt || "图片预览"}
+        onClose={() => setZoomImage(null)}
+        width={760}
+        footer={<button className="btn" onClick={() => setZoomImage(null)}>关闭</button>}
+      >
+        <div className="kb-attach-image">
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          {zoomImage && <img src={zoomImage.src} alt={zoomImage.alt} />}
+        </div>
+      </Modal>
+
+      {/* 附件预览：图片直接看图，其余查看解析后的 Markdown 全文（发送前核对内容） */}
+      <Modal
+        open={Boolean(previewKbAttach)}
+        title={`附件预览 · ${previewKbAttach?.name ?? ""}`}
+        onClose={() => setPreviewKbAttach(null)}
+        width={720}
+        footer={<button className="btn" onClick={() => setPreviewKbAttach(null)}>关闭</button>}
+      >
+        {previewKbAttach?.objectUrl ? (
+          <div className="kb-attach-image">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src={previewKbAttach.objectUrl} alt={previewKbAttach.name} />
+          </div>
+        ) : (
+          <>
+            {previewKbAttach?.warnings.length ? (
+              <div className="kb-attach-warnings">
+                {previewKbAttach.warnings.map((w) => (
+                  <div key={w} className="kb-attach-warning-item"><NavIcon name="alert" size={13} /> {w}</div>
+                ))}
+              </div>
+            ) : null}
+            <div className="kb-attach-preview">
+              <Markdown source={previewKbAttach?.content ?? ""} />
+            </div>
+          </>
+        )}
+      </Modal>
+
+      <Modal
+        open={Boolean(confirmFolder)}
+        title="确认创建知识库"
+        onClose={() => setConfirmFolder(null)}
+        width={460}
+        footer={
+          <>
+            <button className="btn" onClick={() => setConfirmFolder(null)} disabled={creatingKb}>取消</button>
+            <button className="btn primary" disabled={creatingKb} onClick={() => void confirmCreateKnowledgeBase()}>
+              {creatingKb ? "创建中…" : "确认创建"}
+            </button>
+          </>
+        }
+      >
+        <div className="kb-confirm-rows">
+          <div className="kb-confirm-row">
+            <span className="kb-confirm-label">知识库名称</span>
+            <span className="kb-confirm-value">{confirmFolder?.name}</span>
+          </div>
+          <div className="kb-confirm-row">
+            <span className="kb-confirm-label">目录路径</span>
+            <span className="kb-confirm-value">{confirmFolder?.path}</span>
+          </div>
+          <p className="kb-confirm-hint">
+            确认后将以该目录初始化一个空知识库并同步其内容；目录为空时会自动写入 README.md 载体文件，供后续初始化生成规则与索引。
+          </p>
+        </div>
+      </Modal>
+    </div>
+  );
+}

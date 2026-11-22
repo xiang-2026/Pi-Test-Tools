@@ -1,0 +1,94 @@
+/* Lucian UX/UI Prompt #246 视觉规格 · MIT License (c) 2026 Seokwoooo · https://lucianlabs.dev/uxui-prompt/#246
+   静态排名版（由动态 bar race 改造）：常规文档流布局，无播放/拖动/时间轴/动效，零客户端 JS。
+   样式全部限定在 .u246 下，颜色复用项目已有的 --ux-* tokens。
+   保留 #246 视觉：圆角条形 + 内阴影、字重 900 标题 / 800 标签与数值。
+   hover 反馈纯 CSS：条形放大变粗、名次/数值放大、整行浮起高亮，全部用 transform 不影响布局与滚动。 */
+.u246 {
+  --u246-rh: 30px;   /* 每行槽位高度 */
+  --u246-gap: 6px;   /* 行间距 */
+  position: relative; flex: 1; width: 100%; min-height: 0;
+  display: flex; flex-direction: column; color: var(--ux-ink);
+}
+.u246-hd {
+  flex: none; display: flex; justify-content: space-between; align-items: baseline;
+  gap: 10px; margin-bottom: 12px;
+}
+.u246-hd b { font-size: 14px; font-weight: 900; }
+.u246-hd span { font-size: 10.5px; font-weight: 700; color: var(--ux-ink-3); white-space: nowrap; }
+
+/* 列表最多露 6 行，其余在卡片内滚动；safe center：未溢出时垂直居中，溢出时退化为从顶部开始。
+   溢出余量的关键：容器**只留右侧 8px**，左侧余量交给行 margin-left:10px，桌面再给行 margin-right:12px，
+   容纳 hover scale(1.045) 的横向外扩，避免行/数值右边缘越出容器触发横向滚动条并裁掉右侧数字。
+   margin 不进入 min-content，不会重现窄屏横向溢出；不能用容器横向 padding（会撑宽 .dash-card）。
+   overflow-x:clip + 隐藏滚动条：不再展示任何滚动条，纵向仍可滚轮滚动查看第 7/8 名。
+   垂直 padding 计入 max-height，保证仍精确露出 6 行。 */
+.u246-ch {
+  position: relative; z-index: 1;
+  flex: 1; min-height: 0; display: flex; flex-direction: column;
+  justify-content: safe center; gap: var(--u246-gap);
+  max-height: calc(6 * var(--u246-rh) + 5 * var(--u246-gap) + 6px);
+  overflow-y: auto; overflow-x: clip; overscroll-behavior: contain;
+  padding: 3px 8px 3px 0;
+  scrollbar-width: none;
+}
+.u246-ch::-webkit-scrollbar { display: none; }
+
+/* 单列网格：名次 | 项目名 | 条形 | 数值；track 用 minmax(0,1fr) 保证窄屏可收缩不溢出。
+   hover 反馈：整行轻微浮起放大 + 高亮底 + 阴影；条形变粗提亮、名次与数值同步放大。
+   放大一律用 transform（不占布局位置），行两侧 margin 已留余量避免被滚动区裁掉。 */
+.u246-r {
+  position: relative; flex: none; height: var(--u246-rh); margin: 0 12px 0 10px;
+  display: grid; grid-template-columns: 20px 84px minmax(0, 1fr) 36px;
+  align-items: center; gap: 8px; border-radius: 10px;
+  transition: transform .34s var(--ux-spring), background-color .24s var(--ux-ease), box-shadow .24s var(--ux-ease);
+}
+.u246-r:hover {
+  z-index: 3;
+  transform: scale(1.045);
+  background: var(--ux-surface-2);
+  box-shadow: 0 10px 22px -12px var(--ux-shadow-strong);
+}
+.u246-rank {
+  text-align: right; font-size: 10.5px; font-weight: 800;
+  color: var(--ux-ink-3); font-variant-numeric: tabular-nums;
+  transform-origin: right center;
+  transition: transform .34s var(--ux-spring), color .24s var(--ux-ease);
+}
+.u246-r:hover .u246-rank { transform: scale(1.22); color: var(--c); }
+.u246-r b {
+  min-width: 0; text-align: right; font-size: 11.5px; font-weight: 800;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  transition: color .24s var(--ux-ease);
+}
+.u246-r:hover b { color: var(--ux-ink); }
+.u246-track { min-width: 0; display: flex; align-items: center; }
+.u246-bar {
+  display: block; height: 11px; border-radius: 5px;
+  background: var(--c); box-shadow: inset 0 -2px 0 rgba(0, 0, 0, .12);
+  transform-origin: left center;
+  transition: transform .34s var(--ux-spring), filter .24s var(--ux-ease), box-shadow .24s var(--ux-ease);
+}
+.u246-r:hover .u246-bar {
+  transform: scaleY(1.22);
+  filter: brightness(1.06) saturate(1.08);
+  box-shadow: inset 0 -2px 0 rgba(0, 0, 0, .14), 0 6px 14px -6px var(--c);
+}
+.u246-v {
+  text-align: right; font-size: 11.5px; font-weight: 800;
+  color: var(--ux-ink-2); font-variant-numeric: tabular-nums;
+  transform-origin: right center;
+  transition: transform .34s var(--ux-spring), color .24s var(--ux-ease);
+}
+.u246-r:hover .u246-v { transform: scale(1.16); color: var(--ux-ink); }
+
+/* 窄屏收窄名次/名称/数值列，给条形让出空间，避免项目名把整行撑宽。
+   窄屏行宽小，放大外扩仅约 3px，右侧 8px 容器余量已足够；去掉 margin-right 保住条形轨道宽度。 */
+@media (max-width: 640px) {
+  .u246-r { grid-template-columns: 16px 64px minmax(0, 1fr) 32px; gap: 6px; margin-right: 0; }
+  .u246-r b { font-size: 10.5px; }
+}
+
+/* 尊重系统减少动效偏好：静态组件本身无动画，这里仅兜底禁用任何继承来的过渡 */
+@media (prefers-reduced-motion: reduce) {
+  .u246, .u246 * { animation: none !important; transition: none !important; }
+}
