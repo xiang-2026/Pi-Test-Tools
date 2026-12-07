@@ -1,5 +1,6 @@
 node_modules/
 .next/
+.next.bak.*/
 out/
 build/
 *.log
@@ -10,6 +11,8 @@ data/*.db-journal
 data/*.db-wal
 data/*.db-shm
 data/uploads/
+# 知识库存放区（新建知识库时从本地目录复制进来的内容，属运行时数据；已跟踪的测试素材不受影响）
+data/wiki/
 .DS_Store
 # 一键启动自动下载的 Node 运行时
 .runtime/

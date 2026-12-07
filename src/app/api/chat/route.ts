@@ -80,8 +80,15 @@ export async function POST(req: NextRequest) {
           message,
           (text) => send("delta", { text }),
           (text) => send("thinking", { text }),
-          (attempt, maxAttempts, kind) => send("retry", { attempt, maxAttempts, reason: retryReasonLabel(kind) }),
+          (attempt, maxAttempts, kind, info) =>
+            send("retry", { attempt, maxAttempts, reason: retryReasonLabel(kind), ...info }),
           () => send("calling", { stage }),
+          // 对齐 ZCode TailDiscarded：已输出的半截内容作废，前端清空后由重试整段重新推送。
+          (info) =>
+            send("reset", {
+              ...info,
+              message: "连接中断，已丢弃未完成的输出，正在重新连接",
+            }),
         );
         // 未产生真流式增量（本地引擎 / 降级通道）：分片模拟推送完整产出。
         if (!result.streamed && result.content) {

@@ -185,6 +185,7 @@ export function runQualityGate(
   testPoints: TestPoint[],
   requirements?: Array<{ id: string }>,
   clarifications?: ClarificationItem[],
+  allowedSources?: string[],
 ): GateResult {
   const findings: GateFinding[] = [];
   const push = (f: GateFinding) => {
@@ -495,6 +496,27 @@ export function runQualityGate(
       detail: `${p0}/${cases.length} 条为 P0（${Math.round((p0 / cases.length) * 100)}%），削弱优先级区分度。`,
       suggestion: "仅主流程、资金、权限、数据正确性保留 P0，其余下调。",
     });
+  }
+
+  // ---------- 知识来源可核对（防编造引用）----------
+  // 传 undefined 表示本次没有可核对的检索集合（未关联项目 / 未执行检索），跳过校验；
+  // 传空数组表示「检索过但零命中」——此时任何来源标注都属于编造，必须报出来。
+  if (allowedSources) {
+    const allowed = new Set(allowedSources.map((s) => String(s).trim()).filter(Boolean));
+    for (const tc of cases) {
+      const cited = [...new Set((tc.source_knowledge ?? []).map((s) => String(s).trim()).filter(Boolean))];
+      for (const src of cited) {
+        if (allowed.has(src)) continue;
+        push({
+          code: "unknown_source",
+          severity: "major",
+          subject: tc.id,
+          title: "引用了本次检索结果之外的来源",
+          detail: `来源「${src}」不在本次知识库命中列表中${allowed.size ? `（本次可用来源 ${allowed.size} 条）` : "（本次检索零命中）"}。`,
+          suggestion: "删除该来源标注，或改为「可用来源清单」里真实存在的 source；本次检索无命中时不要标注任何来源。",
+        });
+      }
+    }
   }
 
   const blockerCount = findings.filter((f) => f.severity === "blocker").length;

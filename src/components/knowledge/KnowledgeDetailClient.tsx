@@ -4,15 +4,16 @@ import { useCallback, useState } from "react";
 import { useRouter } from "next/navigation";
 import NavIcon from "@/components/layout/NavIcon";
 import Modal from "@/components/ui/Modal";
+import Switch from "@/components/ui/Switch";
+import Checkbox from "@/components/ui/Checkbox";
 import { useToast } from "@/components/ui/Toast";
-import { syncKnowledgeBaseFromPathAction } from "@/actions/knowledge";
+import { setKnowledgeBaseGlobalAction, syncKnowledgeBaseFromPathAction } from "@/actions/knowledge";
 import KnowledgeGraphPanel from "./KnowledgeGraphPanel";
 import KnowledgeImagePanel from "./KnowledgeImagePanel";
 import KnowledgeHome from "./KnowledgeHome";
 import type {
   KnowledgeBase,
   KnowledgeBaseDetailStats,
-  Project,
 } from "@/lib/types";
 
 type Tab = "overview" | "wiki" | "images" | "graph";
@@ -27,19 +28,11 @@ const TABS: Array<{ id: Tab; label: string }> = [
 /** 单个知识库详情页：概览、Wiki 工作台、图片与描述、知识图谱。 */
 export default function KnowledgeDetailClient({
   kb,
-  projects,
   stats,
-  localDir,
-  localDirExpected,
   descPlaceholder,
 }: {
   kb: KnowledgeBase;
-  projects: Project[];
   stats: KnowledgeBaseDetailStats;
-  /** 本地 wiki 实际落盘目录（存在时由服务端解析）；online 类型为 null。 */
-  localDir?: string | null;
-  /** 目录未创建时的预期路径，按 KB_LOCAL_ROOT 同规则计算。 */
-  localDirExpected?: string | null;
   /** 概览描述的默认文案（系统设置可配置）；知识库自身已填写描述时优先。 */
   descPlaceholder?: string;
 }) {
@@ -53,21 +46,60 @@ export default function KnowledgeDetailClient({
   // 数据库信息同步：展示绑定路径并从该目录重新导入。
   const [syncOpen, setSyncOpen] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  // 强制重建：忽略哈希跳过逻辑，全量重解析分块并清空该库图谱抽取缓存
+  const [syncForce, setSyncForce] = useState(false);
+  // 全局模式：与「关联项目」解耦的独立开关，两者可共存（关联项目 + 全局可见）。
+  const [scopeSaving, setScopeSaving] = useState(false);
   const router = useRouter();
   const toast = useToast();
 
-  const runSync = async () => {
+  const toggleGlobal = async (next: boolean) => {
+    if (scopeSaving || next === kb.is_global) return;
+    setScopeSaving(true);
+    try {
+      await setKnowledgeBaseGlobalAction(kb.id, next);
+      router.refresh();
+      window.dispatchEvent(new Event("tcs:kb-changed"));
+      toast(
+        next ? "已开启全局模式：所有项目生成用例时均可检索" : "已关闭全局模式：仅关联项目可检索",
+        "success",
+      );
+    } catch (err) {
+      toast((err as Error).message || "切换全局模式失败", "error");
+    } finally {
+      setScopeSaving(false);
+    }
+  };
+
+  // 概览描述按「业务介绍 / 知识库目录」拆分，目录单独渲染为可复制的信息条。
+  const DIR_LINE = /^知识库目录[：:]\s*(.+)$/;
+  const descLines = (kb.description ?? "").split(/\r?\n/);
+  const overviewDir =
+    descLines.map((line) => DIR_LINE.exec(line.trim())?.[1]?.trim() ?? "").find(Boolean) ?? "";
+  const overviewText = descLines
+    .filter((line) => !DIR_LINE.test(line.trim()))
+    .join("\n")
+    .trim();
+
+  const runSync = async (forceRebuild = false) => {
     if (syncing) return;
     setSyncing(true);
+    // 立即关闭确认弹窗：同步在后台继续，由右上角按钮的旋转图标表示进度
+    setSyncOpen(false);
     try {
-      const result = await syncKnowledgeBaseFromPathAction(kb.id, false);
+      const startedAt = Date.now();
+      const result = await syncKnowledgeBaseFromPathAction(kb.id, forceRebuild);
+      // 同步过快（文件均未变化）时也保证旋转图标可见，避免「点了没反应」的错觉
+      const elapsed = Date.now() - startedAt;
+      const minVisible = forceRebuild ? 900 : 600;
+      if (elapsed < minVisible) await new Promise((r) => setTimeout(r, minVisible - elapsed));
       // 图谱构建已异步化：同步收尾按需挂号后台构建（首次 / 新增来源），这里只反馈触发结果。
-      setSyncOpen(false);
       router.refresh();
       window.dispatchEvent(new Event("tcs:kb-changed"));
       const summary =
         `已同步 ${result.pages} 个页面 / ${result.totalChunks} 个分块` +
-        (result.skipped.length ? `，跳过 ${result.skipped.length} 个未变化文件` : "");
+        (forceRebuild ? "（强制重建）" : "") +
+        (result.skipped.length ? `，跳过 ${result.skipped.length} 个文件` : "");
       const auto = result.graphAutoBuild;
       const cap = result.imageAutoCaption;
       const graphNote = auto?.started
@@ -102,18 +134,45 @@ export default function KnowledgeDetailClient({
               <span className={`badge ${kb.category === "online" ? "published" : "plain"}`}>
                 {kb.category === "online" ? "在线知识库" : "本地 wiki"}
               </span>
-              <span className="badge plain">{kb.project_name ?? "全局知识"}</span>
+              {kb.project_name ? <span className="badge plain">{kb.project_name}</span> : null}
+              {kb.is_global ? (
+                <span className="badge plain">全局知识</span>
+              ) : kb.project_name ? null : (
+                <span className="badge plain">未关联项目</span>
+              )}
             </div>
           </div>
         </div>
         <div className="kb-detail-actions">
           <button
-            className="btn sm ui-tip ui-tip-down ui-tip-end"
-            data-tip={syncing ? "正在同步知识库…" : "同步知识库（查看应用路径并重新导入数据库）"}
+            type="button"
+            className="kb-action-btn"
+            aria-label="同步知识库"
+            title={syncing ? "正在同步知识库…" : "同步知识库（从存储目录重新导入并更新索引）"}
             disabled={syncing}
-            onClick={() => setSyncOpen(true)}
+            onClick={() => {
+              setSyncForce(false);
+              setSyncOpen(true);
+            }}
           >
-            {syncing ? "同步中…" : "同步"}
+            <svg
+              className={syncing ? "kb-sync-icon spinning" : "kb-sync-icon"}
+              width="20"
+              height="20"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+              focusable="false"
+            >
+              <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" />
+              <path d="M21 3v5h-5" />
+              <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" />
+              <path d="M8 16H3v5" />
+            </svg>
           </button>
         </div>
       </header>
@@ -162,25 +221,35 @@ export default function KnowledgeDetailClient({
         {activeTab === "overview" && (
           <section className="kb-panel">
             <h2 className="kb-panel-title">知识库概览</h2>
-            <p className="kb-overview-desc">{kb.description || descPlaceholder || "暂无描述"}</p>
-            <div className="kb-meta-grid">
-              <div className="kb-meta-item"><span>关联项目</span><b>{kb.project_name ?? "全局知识"}</b></div>
-              <div className="kb-meta-item"><span>知识库类型</span><b>{kb.category === "online" ? "在线知识库" : "本地 wiki"}</b></div>
-              <div className="kb-meta-item">
-                <span>{kb.category === "online" ? "接口地址" : "本地 wiki 目录"}</span>
-                <b title={localDir || localDirExpected || kb.path || undefined}>
-                  {localDir || localDirExpected || kb.path || "—"}
-                  {localDirExpected && !localDir ? "（目录未创建）" : ""}
-                </b>
+            <p className="kb-overview-desc">{overviewText || descPlaceholder || "暂无描述"}</p>
+            {overviewDir ? (
+              <div className="kb-dir-line">
+                <NavIcon name="folder" size={14} />
+                <span className="kb-dir-line-label">知识库目录</span>
+                <code className="kb-dir-line-path" title={overviewDir}>{overviewDir}</code>
               </div>
-              <div className="kb-meta-item"><span>知识库 ID</span><b>{kb.id}</b></div>
+            ) : null}
+            <div className="kb-meta-grid">
+              <div className="kb-meta-item kb-meta-item-scope">
+                <div className="kb-meta-scope-head">
+                  <span>全局模式</span>
+                  <Switch
+                    checked={kb.is_global}
+                    disabled={scopeSaving}
+                    onChange={(next) => void toggleGlobal(next)}
+                    ariaLabel="全局模式"
+                  />
+                </div>
+                <b>已关联项目：{kb.project_name ?? "未关联"}</b>
+                <b>全局模式：{kb.is_global ? "已开启" : "未开启"}</b>
+              </div>
               <div className="kb-meta-item"><span>创建时间</span><b>{kb.created_at}</b></div>
               <div className="kb-meta-item"><span>更新时间</span><b>{kb.updated_at}</b></div>
             </div>
           </section>
         )}
 
-        {activeTab === "wiki" && <KnowledgeHome kbId={kb.id} projects={projects} jumpTo={wikiJump} />}
+        {activeTab === "wiki" && <KnowledgeHome kbId={kb.id} jumpTo={wikiJump} />}
 
         {activeTab === "images" && <KnowledgeImagePanel kbId={kb.id} />}
         {activeTab === "graph" && <KnowledgeGraphPanel kbId={kb.id} onOpenWiki={openWikiFromGraph} />}
@@ -194,23 +263,27 @@ export default function KnowledgeDetailClient({
         footer={
           <>
             <button className="btn" onClick={() => setSyncOpen(false)} disabled={syncing}>取消</button>
-            <button className="btn primary" disabled={syncing} onClick={() => void runSync()}>
+            <button className="btn primary" disabled={syncing} onClick={() => void runSync(syncForce)}>
               {syncing ? "同步中…" : "同步"}
             </button>
           </>
         }
       >
         <div className="kb-confirm-rows">
-          <div className="kb-confirm-row">
-            <span className="kb-confirm-label">知识库名称</span>
-            <span className="kb-confirm-value">{kb.name}</span>
-          </div>
-          <div className="kb-confirm-row">
-            <span className="kb-confirm-label">应用路径</span>
-            <span className="kb-confirm-value">{kb.path || "（未设置目录）"}</span>
+          {/* 整行可点：复选框自身点击不冒泡（避免双次切换） */}
+          <div className="kb-sync-force" onClick={() => setSyncForce((v) => !v)}>
+            <span className="kb-sync-force-check" onClick={(e) => e.stopPropagation()}>
+              <Checkbox checked={syncForce} onChange={setSyncForce} ariaLabel="强制重建" />
+            </span>
+            <span className="kb-sync-force-text">
+              <strong>强制重建</strong>
+              <span>忽略内容哈希，重新解析全部文件的分块，并清空图谱抽取缓存后重跑（较慢，日常同步不需要）</span>
+            </span>
           </div>
           <p className="kb-confirm-hint">
-            同步将从该目录重新扫描文档并导入数据库（分块、Wiki 页面、链接与图谱），未变化的文件自动跳过。
+            <strong>轻量同步：</strong>
+            <br />
+            同步将重新扫描文档并导入数据库（分块、Wiki 页面、链接与图谱）
           </p>
         </div>
       </Modal>

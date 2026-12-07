@@ -7,7 +7,9 @@ import { existsSync, readFileSync } from "node:fs";
 import { extname } from "node:path";
 import { Type } from "typebox";
 import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { all } from "../db";
 import { DEFAULT_PERMISSION, type PermissionState } from "../permission-mode";
+import { buildKbIndex, buildKbRules } from "./scaffold";
 import { createKbProposal, type KbProposalRow } from "./chat-store";
 import { applyKbProposalNow, type AppliedProposal } from "./proposals";
 import { listImages } from "../knowledge-images";
@@ -57,6 +59,32 @@ function formatBytes(size: number): string {
   return size >= 1024 ? `${(size / 1024).toFixed(1)}KB` : `${size}B`;
 }
 
+/**
+ * kb_read 读的是磁盘原文，早期生成的页面里图片是 `../附件/<20位hash>.png` 相对路径；
+ * 模型会把它自行拼成 `/api/files/...` 导致 404 破图。这里按 wiki_images 的 url
+ * （uploads 侧 hash 以同一 20 位为前缀）替换为可直接访问的地址，新旧库都适用。
+ */
+function rewriteAttachmentUrls(kbId: string, text: string): string {
+  if (!text.includes("附件/")) return text;
+  let rows: Array<{ url: string }> = [];
+  try {
+    rows = all<{ url: string }>(`SELECT url FROM wiki_images WHERE kb_id = ?`, [kbId]);
+  } catch {
+    return text;
+  }
+  if (!rows.length) return text;
+  let out = text;
+  for (const row of rows) {
+    const fileName = row.url.split("/").pop() ?? "";
+    const hash = fileName.replace(/\.[a-z0-9]+$/i, "");
+    if (hash.length < 16) continue;
+    const stem = hash.slice(0, 20);
+    const pattern = new RegExp(`(?:\\.\\./|Wiki/)?附件/${stem}[a-zA-Z0-9]*\\.[a-z0-9]+`, "gi");
+    out = out.replace(pattern, row.url);
+  }
+  return out;
+}
+
 function currentContent(vault: KbVault, rel: string): { exists: boolean; content: string | null; isDir: boolean } {
   const target = resolveVaultPath(vault, rel);
   if (!target.exists) return { exists: false, content: null, isDir: false };
@@ -74,98 +102,15 @@ function validateWritablePath(rel: string): void {
 }
 
 function rulesTemplate(vault: KbVault): string {
-  const project = vault.kb.project_name ?? "本项目";
-  return `# ${vault.kb.name} · 智能体使用规则
-
-本文件约束所有在本知识库（Vault）中工作的会话。执行任何检索、问答、编写、分析任务前，先读本文件与 \`README.md\` 索引。
-
-## 一、通用执行规则
-
-- 执行前先定位主题所属模块，检索 \`Wiki/项目功能模块/\` 下对应笔记；缺失内容标注「未找到、需补充」，禁止编造。
-- 回答基于库内事实，结论先行、事实与推断分开；关键结论附 \`[[页面]]\` 或文件路径来源。
-- 本知识库服务 ${project} 的完整研发流程：需求澄清、方案设计、开发实现、测试验证、缺陷分析与经验沉淀。
-
-## 二、编辑与新增规则
-
-- 先查重再定「更新」或「新增」：既有笔记能承载就更新，确无承载才新建。
-- 沉淀路由：
-  - 模块相关 → \`Wiki/项目功能模块/<模块>.md\`
-  - 跨模块通用规则 → \`Wiki/全局规则/<规则>.md\`
-  - 项目级资料与环境 → \`Wiki/相关文档/<文档>.md\`
-  - 测试资产 → \`Wiki/测试相关/<测试计划|测试用例>.md\`
-  - 原始素材 → \`Raw/\`（只读，只进不出）
-- 写入前必须通过 \`kb_propose_write\` 提交提案，展示目标路径、操作类型、完整正文与索引连带更新，经用户确认后才落盘。
-- 任何新增 / 修改 / 删除后，必须同步更新 \`README.md\` 对应条目，禁止出现未登记的孤儿知识。
-- 缺失信息用「待补充 / 待确认」标注，不补写未经证实的关键事实。
-
-## 三、检索规则
-
-- 定位主题所属模块，优先检索 \`Wiki/项目功能模块/<模块>.md\`。
-- 结合 \`Wiki/全局规则/\`、\`Wiki/相关文档/\`、\`Wiki/测试相关/\` 补全上下文。
-- 检索命中后跟进双链关联，补全模块之间的业务依赖与上下游关系。
-- 跨库问题分别读取各库规则，答案区分来源；本环境一次只服务一个知识库。
-
-## 四、Obsidian 文件关联规则
-
-- 笔记之间用 \`[[双链]]\` 关联，用 \`#标签\` 标注分类。
-- 每条知识注明来源（需求文档名 / 缺陷单号 / 接口文档等）。
-- 日期格式统一为 \`YYYY-MM-DD\`；结构化知识优先用表格。
-- 遵循 Obsidian Flavored Markdown：双链、callout、frontmatter 属性、\`![[embed]]\`。
-
-## 五、测试相关规则
-
-- 测试计划、测试用例、测试环境等沉淀到 \`Wiki/测试相关/\` 对应笔记。
-- 输出测试文档（用例等）前，依次检索该模块笔记的：业务规则 → 操作路径 → 字段约束，并叠加适用的全局规则与既有测试用例，作为设计依据。
-- 生成测试用例时必须同时补全功能场景之间的业务关联。
-
-## 六、保护区域
-
-- 默认不修改 \`.obsidian/\`、视图配置与插件配置。
-- 不修改知识库之外的任何路径；\`Raw/\` 只读。
-`;
+  return buildKbRules({ name: vault.kb.name, projectName: vault.kb.project_name });
 }
 
 function readmeTemplate(vault: KbVault): string {
-  const project = vault.kb.project_name ?? "本项目";
-  const desc = vault.kb.description?.trim() || "暂无描述";
-  return `# ${vault.kb.name} · 知识总索引
-
-## 一、项目定义与目录说明
-
-- **项目定位**：${project}。${desc}
-- **Raw/**：原始素材（需求文档 / PRD、接口文档、UI 设计稿、会议纪要、线上日志等），只读，只进不出。
-- **Wiki/项目功能模块/**：各功能模块的业务知识，每个模块一个 md，包含业务规则、操作路径、字段约束。
-- **Wiki/全局规则/**：跨模块通用的规则与规范（通用业务规则、字段规范、权限模型、命名规范等）。
-- **Wiki/相关文档/**：项目级参考文档与环境信息（系统架构、技术方案、接口规范、各环境信息）。
-- **Wiki/测试相关/**：测试资产（测试计划、测试用例、测试环境等）。
-
-## 二、索引登记
-
-| 分类 | 笔记 | 状态 | 标签 |
-| --- | --- | --- | --- |
-| 项目功能模块 | （待补充） | 待补充 | #模块 |
-| 全局规则 | （待补充） | 待补充 | #全局规则 |
-| 相关文档 | （待补充） | 待补充 | #相关文档 |
-| 测试相关 | （待补充） | 待补充 | #测试 |
-
-> 新增或更新笔记后，必须在此登记 \`[[双链]]\` 并把状态改为「已入库」。
-
-## 三、关联关系
-
-- （待补充）用 \`[[双链]]\` 描述模块之间的依赖关系，以及全局规则适用于哪些模块。
-
-## 四、新模块条目模板
-
-\`\`\`markdown
-### <模块名称>
-
-- 路径：\`Wiki/项目功能模块/<模块>.md\`
-- 状态：待补充 / 已入库
-- 标签：#模块
-- 关联：[[相关模块]]、[[相关规则]]
-- 来源：<需求文档名 / 缺陷单号 / 接口文档>
-\`\`\`
-`;
+  return buildKbIndex({
+    name: vault.kb.name,
+    projectName: vault.kb.project_name,
+    description: vault.kb.description,
+  });
 }
 
 export function createKbTools(session: KbToolSession): ToolDefinition[] {
@@ -206,12 +151,25 @@ export function createKbTools(session: KbToolSession): ToolDefinition[] {
         depth: Type.Optional(Type.Number({ description: "遍历深度，1-4，默认 4", minimum: 1, maximum: 4 })),
       }),
       async execute(_id, params) {
-        const entries = listVaultTree(vault, params.path ?? "", params.depth ?? 4);
-        if (!entries.length) return textResult("（目录为空）", { count: 0 });
-        const lines = entries.map((entry) =>
-          entry.type === "dir" ? `[目录] ${entry.path}/` : `[文件] ${entry.path} (${formatBytes(entry.size ?? 0)})`,
-        );
-        return textResult(lines.join("\n"), { count: entries.length });
+        const target = params.path ?? "";
+        try {
+          const entries = listVaultTree(vault, target, params.depth ?? 4);
+          if (!entries.length) return textResult("（目录为空）", { count: 0 });
+          const lines = entries.map((entry) =>
+            entry.type === "dir" ? `[目录] ${entry.path}/` : `[文件] ${entry.path} (${formatBytes(entry.size ?? 0)})`,
+          );
+          return textResult(lines.join("\n"), { count: entries.length });
+        } catch (err) {
+          // 路径写错时直接回根目录清单：模型拿到可用路径即可纠正，避免连续盲试同一错误路径。
+          const rootEntries = listVaultTree(vault, "", 2);
+          const listing = rootEntries
+            .map((entry) => (entry.type === "dir" ? `[目录] ${entry.path}/` : `[文件] ${entry.path}`))
+            .join("\n");
+          return textResult(
+            `路径「${target || "/"}」不可用：${(err as Error).message}\n\n知识库根目录内容：\n${listing || "（空）"}\n\n请使用上面列出的相对路径。`,
+            { count: rootEntries.length, error: true },
+          );
+        }
       },
     }),
 
@@ -224,13 +182,26 @@ export function createKbTools(session: KbToolSession): ToolDefinition[] {
         max_chars: Type.Optional(Type.Number({ description: "最多返回的字符数，默认 48000", minimum: 500 })),
       }),
       async execute(_id, params) {
-        const result = readVaultText(vault, params.path, Math.min(params.max_chars ?? 48000, 120000));
-        const notice = result.truncated ? "\n\n（内容过长，已截断）" : "";
-        return textResult(`# ${result.path}\n\n${result.content}${notice}`, {
-          path: result.path,
-          size: result.size,
-          truncated: result.truncated,
-        });
+        try {
+          const result = readVaultText(vault, params.path, Math.min(params.max_chars ?? 48000, 120000));
+          const notice = result.truncated ? "\n\n（内容过长，已截断）" : "";
+          // 图片相对路径统一换成可访问 URL，避免模型自行拼接出 404 链接。
+          const content = rewriteAttachmentUrls(vault.kb.id, result.content);
+          return textResult(`# ${result.path}\n\n${content}${notice}`, {
+            path: result.path,
+            size: result.size,
+            truncated: result.truncated,
+          });
+        } catch (err) {
+          // 与 kb_list 一致：读取失败时附上可用文件清单，模型无需再盲试路径。
+          const files = listVaultTree(vault, "", 2)
+            .filter((entry) => entry.type === "file")
+            .map((entry) => `- ${entry.path}`);
+          return textResult(
+            `读取失败：${(err as Error).message}\n\n可读取的文件：\n${files.join("\n") || "（根目录暂无文本文件，可用 kb_list 查看子目录）"}\n\n请使用完整相对路径重新读取。`,
+            { path: params.path, error: true },
+          );
+        }
       },
     }),
 
@@ -438,9 +409,7 @@ export function createKbTools(session: KbToolSession): ToolDefinition[] {
               `${KB_RAW_DIR}/UI设计稿`,
               "Wiki/项目功能模块",
               "Wiki/全局规则",
-              "Wiki/相关文档",
-              "Wiki/测试相关",
-            ].join("、")}。`,
+            ].join("、")}（相关文档、测试相关等分类按需创建）。`,
             created.length
               ? "请告知用户确认后才会创建文件；目录会在首次写入对应笔记时自动创建。"
               : "目录会在首次写入对应笔记时自动创建。",

@@ -35,13 +35,14 @@ import {
   type LlmContentPart,
 } from "./provider";
 import { piEnabled, runPiSkill } from "./pi-provider";
+import { createStageKbSearchTool, STAGE_KB_SEARCH_TOOL } from "./kb-search-tool";
 import { SKILLS, SKILL_BY_NAME, type SkillDefinition } from "./skills";
 import { skillSystemPrompt } from "./skill-loader";
 import { DISTRIBUTION_TARGET, caseCountTarget, renderGateMarkdown, runQualityGate } from "../quality-gate";
 import { repairTestCases, repairableFindings, type RepairOutcome } from "./repair";
 import { collectKnowledgeImages, toModelImageUrl } from "./vision";
 import { parsePointDescription, pointTitle } from "../testpoint-format";
-import { nowIso } from "../db";
+import { newId, nowIso } from "../db";
 import {
   mergeCaseRevision,
   recomputeCoverage,
@@ -103,6 +104,12 @@ export interface StageContext {
   pendingClarifications?: ClarificationItem[];
   /** 检索未执行的原因（未关联项目 / 项目无可用知识库）：让模型如实说明，而不是谎称「知识库为空」。 */
   retrievalNote?: string;
+  /**
+   * 本次可引用的知识来源全集（增强阶段的全部命中，不受下游 RAG_TOP_K 截断影响）。
+   * 用例阶段据此填写 source_knowledge，门禁据此核对引用是否真实存在。
+   * undefined 表示本次没有可核对的检索集合（未关联项目 / 未执行检索），门禁跳过来源校验。
+   */
+  knowledgeSourceIndex?: string[];
   /** 评审分片信息（分片模式下由 runTestcaseReview 注入，buildUserPrompt 据此走分片契约）。 */
   shardInfo?: {
     shardIndex: number;
@@ -125,14 +132,29 @@ export interface StageRunConfig {
   skillIds?: string[];
 }
 
+/** 重试事件的溯源信息（对齐 ZCode：失败请求和新发起的恢复请求必须能对应上）。 */
+export interface LlmRetryInfo {
+  /** 本轮失败请求的标识。 */
+  requestId: string;
+  /** 上一次失败请求的标识：用于确认「旧请求超时后确实发出了新请求」。 */
+  recoveredFromRequestId?: string;
+  /** 本轮是否因已输出内容而丢弃重开。 */
+  discarded: boolean;
+}
+
 /** 阶段执行钩子：onDelta 透传模型正文增量，onThinking 透传模型推理（思考）增量。 */
 export interface StageHooks {
   onDelta?: (text: string) => void;
   onThinking?: (text: string) => void;
-  /** LLM 调用失败且本次尝试未产生流式输出时的自动重试信号（attempt 从 1 开始；kind 为失败分类）。 */
-  onRetry?: (attempt: number, maxAttempts: number, kind?: string) => void;
+  /** 模型调用失败后的自动重试信号（attempt 从 1 开始；kind 为失败分类）。 */
+  onRetry?: (attempt: number, maxAttempts: number, kind?: string, info?: LlmRetryInfo) => void;
   /** 每次实际发起模型调用时触发（心跳信号：区分「调用中」与「挂死」）。 */
   onCallStart?: () => void;
+  /**
+   * 已流出内容后中断：本轮半截输出作废，调用方需清空已渲染内容（对齐 ZCode TailDiscarded）。
+   * 与「保留 + 分隔标注」不同，丢弃能保证最终消息不出现前后两段拼接。
+   */
+  onDiscard?: (info: { attempt: number; kind?: string; discardedChars: number }) => void;
 }
 
 export interface StageResult {
@@ -194,7 +216,12 @@ const ANALYSIS_TEXT_LIMIT = 8000;
 // - 超时语义：流式请求只监测「空闲」（provider 空闲看门狗，随重试次数 +30s 递增），不设整体墙钟——
 //   健康慢流不被误杀；非流式请求保留整体超时 LLM_ATTEMPT_TIMEOUT_MS
 // 重试耗尽不再静默降级本地模板——显式失败并把选择权交给用户；未配置模型时才走本地规则引擎。
-const LLM_MAX_ATTEMPTS = Number(process.env.LLM_MAX_ATTEMPTS) > 0 ? Number(process.env.LLM_MAX_ATTEMPTS) : 3;
+// 重试次数上限（不含首次）：默认 5 次，即最多 6 次尝试，界面展示「重新连接中 x/5」。
+// LLM_MAX_ATTEMPTS 保留为总尝试次数的覆盖项，兼容旧配置（设置后以它为准）。
+const LLM_MAX_RETRIES = Number(process.env.LLM_MAX_RETRIES) > 0 ? Number(process.env.LLM_MAX_RETRIES) : 5;
+const LLM_MAX_ATTEMPTS = Number(process.env.LLM_MAX_ATTEMPTS) > 0
+  ? Number(process.env.LLM_MAX_ATTEMPTS)
+  : LLM_MAX_RETRIES + 1;
 const LLM_ATTEMPT_TIMEOUT_MS = Number(process.env.LLM_ATTEMPT_TIMEOUT_MS) > 0
   ? Number(process.env.LLM_ATTEMPT_TIMEOUT_MS)
   : 300_000;
@@ -214,7 +241,7 @@ function llmFailureGuidance(err: LlmCallError, retried: boolean): string {
     case "context_overflow":
       return `上下文超出模型窗口（不重试）：请精简输入后重试（如减少测试点数量、缩短需求文档）。${err.message}`;
     default:
-      return `模型调用失败${retried ? `（已重试 ${LLM_MAX_ATTEMPTS} 次）` : ""}：${err.message}。${suffix}${err.kind === "rate_limited" ? "当前被限流，建议稍后再试。" : "持续失败请检查网络或模型服务状态。"}`;
+      return `模型调用失败${retried ? `（已重试 ${Math.max(LLM_MAX_ATTEMPTS - 1, 1)} 次）` : ""}：${err.message}。${suffix}${err.kind === "rate_limited" ? "当前被限流，建议稍后再试。" : "持续失败请检查网络或模型服务状态。"}`;
   }
 }
 
@@ -248,9 +275,6 @@ async function withLlm<T>(
   // 仅最后一个技能的输出对用户可见，流式只透传它；前序技能（链式分析）整体返回。
   const last = skills.length - 1;
   let streamed = false;
-  // 静默重试轮标记：流中断后的重试不再透传正文增量，但思考流需要与失败轮的半截思考
-  // 明确分隔（借鉴 ZCode「废弃 tail 不拼接、另起新行」语义，避免 UI 呈现为一次连续输出）。
-  let mutedThinkingSeparator = false;
   const onDelta = hooks?.onDelta
     ? (text: string) => {
         streamed = true;
@@ -258,6 +282,13 @@ async function withLlm<T>(
       }
     : undefined;
   const onThinking = hooks?.onThinking;
+
+  // 生成用例阶段：给 Pi 通道一个受限的知识库检索工具（最多 3 次、只读），
+  // 让模型能回头查证注入摘要里没有的入口/字段/状态细节。工具会话只开放这一个工具，
+  // 生成阶段不应具备读写文件的能力。LLM / 本地引擎无工具调用能力，仍走一次性注入。
+  const kbSearch = stage === "generate-testcase" && ctx.projectId
+    ? createStageKbSearchTool({ projectId: ctx.projectId })
+    : null;
 
   // 1) 优先走 Pi Coding Agent SDK 原生 Skill 调用（PI_AGENT=on 时启用）。
   if (piEnabled()) {
@@ -270,9 +301,19 @@ async function withLlm<T>(
           buildUserPrompt(stage, ctx, priorAnalyses),
           i === last ? onDelta : undefined,
           i === last ? onThinking : undefined,
+          // 只对最后一个技能开放工具：前序技能是链式分析，不应各自检索一遍。
+          i === last && kbSearch
+            ? { customTools: [kbSearch.tool], tools: [STAGE_KB_SEARCH_TOOL] }
+            : undefined,
         );
         executed.push(skill.name);
         if (i === last) {
+          // 工具查到的来源就地并入可引用索引：模型见过的来源必须被门禁认可，否则会被误判为编造。
+          if (kbSearch?.usedSources.length) {
+            ctx.knowledgeSourceIndex = [
+              ...new Set([...(ctx.knowledgeSourceIndex ?? []), ...kbSearch.usedSources]),
+            ];
+          }
           const data = extractJson<T>(text);
           return {
             stage,
@@ -297,15 +338,17 @@ async function withLlm<T>(
 
   const cfg = ctx.stageConfig?.modelId ? getLlmConfigForModel(ctx.stageConfig.modelId) : getLlmConfig();
   if (cfg.configured) {
-    // 单次技能调用：失败分类驱动重试。流中断（已流出增量后断开）时改为「静默重试」：
-    // 重试轮不再透传增量（客户端不会拼接重复内容），完成后以最终内容整体替换。
+    // 单次技能调用：失败分类驱动重试。已流出内容后中断时，本轮半截输出作废并通知调用方清空
+    // （对齐 ZCode：TailDiscarded + 从安全锚点重开），重试内容整段重新推送，避免前后两段拼接。
+    // 本项目没有工具提交点，锚点等价于本轮请求起点，因此统一按「整轮重开」处理。
     const callLlmWithRetry = async (
       messages: Parameters<typeof chatComplete>[0],
       isLast: boolean,
     ) => {
-      let muted = false; // 流中断后的重试轮：不再向客户端透传增量
       let lastFailure: LlmCallError | null = null;
+      let previousRequestId: string | undefined;
       for (let attempt = 1; attempt <= LLM_MAX_ATTEMPTS; attempt++) {
+        const requestId = newId("llmreq");
         // 非流式请求保留整体超时；流式只靠 provider 的空闲看门狗（阈值随重试递增）
         let timer: ReturnType<typeof setTimeout> | null = null;
         const controller = new AbortController();
@@ -315,28 +358,22 @@ async function withLlm<T>(
             LLM_ATTEMPT_TIMEOUT_MS,
           );
         }
-        let attemptVisible = false; // 本轮是否已向客户端流出任何可见内容（思考也算——半截思考断流后重试同样不能拼接）
-        const attemptOnDelta = onDelta && !muted
+        let attemptVisible = false; // 本轮是否已向客户端流出任何可见内容（思考也算）
+        let attemptChars = 0;
+        const attemptOnDelta = onDelta
           ? (text: string) => {
               attemptVisible = true;
+              attemptChars += text.length;
               onDelta(text);
             }
           : undefined;
-        // 静默重试轮：思考流前插入分隔标注（仅一次），失败轮的半截思考不再伪装成连续输出
-        const attemptOnThinking = muted && onThinking
+        const attemptOnThinking = onThinking
           ? (text: string) => {
-              if (!mutedThinkingSeparator) {
-                mutedThinkingSeparator = true;
-                onThinking("\n〔连接中断，已自动重连，以下为重连后的思考〕\n");
-              }
+              attemptVisible = true;
+              attemptChars += text.length;
               onThinking(text);
             }
-          : onThinking && !muted
-            ? (text: string) => {
-                attemptVisible = true;
-                onThinking(text);
-              }
-            : undefined;
+          : undefined;
         hooks?.onCallStart?.();
         try {
           return isLast
@@ -355,9 +392,16 @@ async function withLlm<T>(
           // 确定性失败（鉴权/参数/超窗）快速失败：重试只会空转
           if (!isRetryableLlmFailure(failure)) throw failure;
           if (attempt >= LLM_MAX_ATTEMPTS) break;
-          hooks?.onRetry?.(attempt, LLM_MAX_ATTEMPTS, failure.kind);
-          // 已流出可见内容（思考/正文）后中断：静默重试（防客户端内容重复拼接）；未流出则正常重试
-          if (attemptVisible) muted = true;
+          // 已流出内容：作废本轮半截输出（调用方清空已渲染内容），下一轮整段重新推送。
+          if (attemptVisible) {
+            hooks?.onDiscard?.({ attempt, kind: failure.kind, discardedChars: attemptChars });
+          }
+          hooks?.onRetry?.(attempt, LLM_MAX_ATTEMPTS, failure.kind, {
+            requestId,
+            ...(previousRequestId ? { recoveredFromRequestId: previousRequestId } : {}),
+            discarded: attemptVisible,
+          });
+          previousRequestId = requestId;
           // 退避：服务端 Retry-After 优先，否则指数退避 + 半幅抖动
           const base = failure.retryAfterMs && failure.retryAfterMs > 0
             ? failure.retryAfterMs
@@ -489,6 +533,14 @@ function buildUserPrompt(stage: WorkflowStage, ctx: StageContext, analyses: stri
     if (lines.length) {
       parts.push(`知识库增强结论（上一阶段结合关联知识库整理，设计测试点与用例时必须遵循；其中给出的真实操作路径应优先于推测）：\n${lines.join("\n\n")}`);
     }
+  }
+  // 用例阶段：给出可引用的来源全集，并明确「只能逐字照抄」，供 source_knowledge 填写与门禁核对。
+  if (stage === "generate-testcase" && ctx.knowledgeSourceIndex) {
+    parts.push(
+      ctx.knowledgeSourceIndex.length
+        ? `可用知识来源清单（source_knowledge 只能逐字引用下列值，不得改写、拼接或自造；未使用知识库的用例不填该字段）：\n${ctx.knowledgeSourceIndex.map((s) => `- ${s}`).join("\n")}`
+        : "可用知识来源清单：本次知识库检索零命中。因此所有用例都不要填写 source_knowledge（填任何来源都会被判定为编造）。",
+    );
   }
   if (ctx.clarifications) parts.push(`需求澄清问答记录（用户对低置信度字段的回答，优先于原需求文本中的歧义描述）：\n${ctx.clarifications}`);
   if (ctx.clarifyHistory?.length) {
@@ -724,7 +776,7 @@ export async function runGenerateTestCase(ctx: StageContext, hooks?: StageHooks)
     const first = (result.data ?? {}) as TestCaseStageData;
     if (!first.revision && first.test_cases?.length) {
       const findingsOf = (cases: TestCase[]) =>
-        runQualityGate(cases, ctx.testPoints ?? []).findings.filter(
+        runQualityGate(cases, ctx.testPoints ?? [], undefined, undefined, ctx.knowledgeSourceIndex).findings.filter(
           (f) => SELF_CHECK_FORMAT_CODES.has(f.code) && f.severity !== "minor",
         );
       const findings = findingsOf(first.test_cases);
@@ -789,7 +841,7 @@ export async function runTestcaseReview(ctx: StageContext, hooks?: StageHooks): 
   const cases = ctx.testCases ?? [];
   const points = ctx.testPoints ?? [];
   // 门禁前置：全局对账先由确定性规则算完，作为「已核实结论」注入评审 prompt（单请求与分片共用）。
-  const gate = runQualityGate(cases, points, ctx.requirements, ctx.pendingClarifications);
+  const gate = runQualityGate(cases, points, ctx.requirements, ctx.pendingClarifications, ctx.knowledgeSourceIndex);
   const result = await runReviewModel(ctx, hooks, gate);
   // 门禁/评审不达标时先自动完善（最多 MAX_REPAIR_ROUNDS 轮），仍不达标再交给人工。
   const { patchedCases, repairLog, revisionLogs, ctx: repairedCtx } = await autoRepairCases(ctx, hooks);
@@ -1108,7 +1160,7 @@ async function autoRepairCases(
   let patched = false;
 
   for (let round = 1; round <= MAX_REPAIR_ROUNDS; round++) {
-    const gate = runQualityGate(cases, testPoints, ctx.requirements, ctx.pendingClarifications);
+    const gate = runQualityGate(cases, testPoints, ctx.requirements, ctx.pendingClarifications, ctx.knowledgeSourceIndex);
     const targets = repairableFindings(gate);
     if (!targets.length) break;
 
@@ -1139,7 +1191,7 @@ async function autoRepairCases(
     const before = JSON.stringify(cases);
     cases = outcome.cases;
     const changed = JSON.stringify(cases) !== before;
-    const nextGate = runQualityGate(cases, testPoints, ctx.requirements, ctx.pendingClarifications);
+    const nextGate = runQualityGate(cases, testPoints, ctx.requirements, ctx.pendingClarifications, ctx.knowledgeSourceIndex);
     repairLog.push({
       round,
       findingsBefore: { blocker: gate.blockerCount, major: gate.majorCount, minor: gate.minorCount },
@@ -1176,7 +1228,7 @@ function attachQualityGate(result: StageResult, ctx: StageContext, repairLog: Re
       : []),
   ];
   const clarifications = dedupeClarifications(declaredClarifications);
-  const gate = runQualityGate(testCases, testPoints, ctx.requirements, clarifications);
+  const gate = runQualityGate(testCases, testPoints, ctx.requirements, clarifications, ctx.knowledgeSourceIndex);
   const report = (result.data ?? {}) as ReviewReport;
   // 覆盖统计改由门禁复算，避免模型估算数字与逐条对账不一致。
   const coverage: ReviewCoverage = {

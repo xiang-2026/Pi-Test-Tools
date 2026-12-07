@@ -224,11 +224,14 @@ export function graphSourceCount(kbId: string): number {
   return (
     get<{ c: number }>(
       `SELECT COUNT(*) AS c FROM (
-         SELECT path FROM wiki_pages WHERE kb_id = ? AND deleted_at IS NULL
+         SELECT path FROM wiki_pages
+         WHERE kb_id = ? AND deleted_at IS NULL
+           AND path NOT IN ('CLAUDE.md', 'AGENTS.md', 'README.md')
          UNION
          SELECT source_ref FROM knowledge_chunks
          WHERE knowledge_base_id = ? AND source_ref IS NOT NULL
            AND source_type IN ('wiki', 'kb_import', 'history_case')
+           AND source_ref NOT IN ('CLAUDE.md', 'AGENTS.md', 'README.md')
        )`,
       [kbId, kbId],
     )?.c ?? 0
@@ -239,12 +242,15 @@ export function graphSourceList(kbId: string, offset: number, limit: number): Ar
   // 按 path 去重：wiki 分支带标题、分块分支标题为 NULL，两列 UNION 不会去重，同一来源会出现两次；
   // 两份标题不同导致抽取哈希永不匹配（缓存死循环），且重复项挤占批次名额使靠后的来源永远排不到。
   return all<{ path: string; title: string | null }>(
-    `SELECT path, MAX(title) AS title FROM (
-       SELECT path, title FROM wiki_pages WHERE kb_id = ? AND deleted_at IS NULL
+     `SELECT path, MAX(title) AS title FROM (
+       SELECT path, title FROM wiki_pages
+       WHERE kb_id = ? AND deleted_at IS NULL
+         AND path NOT IN ('CLAUDE.md', 'AGENTS.md', 'README.md')
        UNION ALL
        SELECT source_ref AS path, NULL AS title FROM knowledge_chunks
        WHERE knowledge_base_id = ? AND source_ref IS NOT NULL
          AND source_type IN ('wiki', 'kb_import', 'history_case')
+         AND source_ref NOT IN ('CLAUDE.md', 'AGENTS.md', 'README.md')
      )
      GROUP BY path
      ORDER BY path ASC LIMIT ? OFFSET ?`,
@@ -455,21 +461,21 @@ export function graphViewData(kbId: string, maxNodes = 30, maxEdges = 60): Graph
   };
 }
 
-/** 加载项目可见的图谱（项目级知识库 + 全局知识库）。 */
+/** 加载项目可见的图谱（关联到该项目的知识库 + 开启全局模式的知识库）。 */
 export function loadProjectGraph(projectId: string): ProjectGraph {
   const nodes = all<GraphNodeRow>(
     `SELECT n.id, n.kb_id, n.project_id, n.name, n.normalized_name, n.type, n.description,
             n.aliases_json, n.source_refs_json, b.name AS kb_name
      FROM kg_nodes n
      JOIN knowledge_bases b ON b.id = n.kb_id
-     WHERE b.project_id = ? OR b.project_id IS NULL`,
+     WHERE b.project_id = ? OR b.is_global = 1`,
     [projectId],
   );
   const edges = all<GraphEdgeRow>(
     `SELECT e.id, e.kb_id, e.project_id, e.from_id, e.to_id, e.relation, e.evidence, e.weight, e.source_ref
      FROM kg_edges e
      JOIN knowledge_bases b ON b.id = e.kb_id
-     WHERE b.project_id = ? OR b.project_id IS NULL`,
+     WHERE b.project_id = ? OR b.is_global = 1`,
     [projectId],
   );
 

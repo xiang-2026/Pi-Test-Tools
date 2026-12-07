@@ -234,6 +234,8 @@ function rowToKb(r: {
   description: string | null;
   category: string;
   path: string | null;
+  source_path?: string | null;
+  is_global?: number | null;
   created_at: string;
   updated_at: string;
 }): KnowledgeBase {
@@ -248,6 +250,9 @@ function rowToKb(r: {
     description: r.description,
     category: (r.category as KnowledgeCategory) ?? "local-wiki",
     path: r.path ?? "",
+    source_path: r.source_path ?? null,
+    // 兼容旧数据：仅在缺列时回退到原口径（未关联项目即全局）。
+    is_global: r.is_global == null ? r.project_id == null : r.is_global !== 0,
     chunk_count: chunkCountForBase(r.id),
     created_at: r.created_at,
     updated_at: r.updated_at,
@@ -399,22 +404,31 @@ export interface KnowledgeInput {
   name: string;
   description?: string;
   category: KnowledgeCategory;
+  /** 绑定目录：项目内相对路径（data/wiki/<目录名>）优先；历史数据可能是绝对路径。 */
   path: string;
+  /** 内容来源目录（选择本地目录时的原始路径），用于「再次选择同一目录」时识别为已创建。 */
+  source_path?: string | null;
 }
 
 export function createKnowledgeBase(input: KnowledgeInput): string {
   const id = newId("zsk");
   const ts = nowIso();
-  run(`INSERT INTO knowledge_bases (id, project_id, name, description, category, path, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, [
-    id,
-    input.project_id,
-    input.name,
-    input.description ?? null,
-    input.category,
-    input.path,
-    ts,
-    ts,
-  ]);
+  run(
+    `INSERT INTO knowledge_bases (id, project_id, name, description, category, path, source_path, is_global, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      id,
+      input.project_id,
+      input.name,
+      input.description ?? null,
+      input.category,
+      input.path,
+      input.source_path ?? null,
+      // 新建口径：不关联项目默认全局；关联项目默认仅项目可见，可在详情页用开关改。
+      input.project_id ? 0 : 1,
+      ts,
+      ts,
+    ],
+  );
   addActivity(input.project_id, "新建知识库", `新建知识库「${input.name}」`);
   return id;
 }
@@ -440,20 +454,22 @@ export interface KnowledgeOption {
   name: string;
   project_id: string | null;
   project_name: string | null;
+  /** 1 = 全局模式（对所有项目可见）；0 = 仅关联项目可见。 */
+  is_global: number;
 }
 
 /** 全量知识库选项（供项目侧选择关联），不分页。 */
 export function allKnowledgeOptions(): KnowledgeOption[] {
   return all<KnowledgeOption>(
-    `SELECT k.id, k.name, k.project_id, p.name AS project_name
+    `SELECT k.id, k.name, k.project_id, k.is_global, p.name AS project_name
      FROM knowledge_bases k LEFT JOIN projects p ON p.id = k.project_id
      ORDER BY k.created_at ASC`,
   );
 }
 
-/** 全部知识库的绑定目录，供新建时做路径去重。 */
-export function listKnowledgeBasePaths(): Array<{ id: string; name: string; path: string | null }> {
-  return all(`SELECT id, name, path FROM knowledge_bases`);
+/** 全部知识库的绑定目录与来源目录，供新建时做路径去重。 */
+export function listKnowledgeBasePaths(): Array<{ id: string; name: string; path: string | null; source_path: string | null }> {
+  return all(`SELECT id, name, path, source_path FROM knowledge_bases`);
 }
 
 /** 设置项目关联的知识库：勾选的关联到该项目；原属于该项目的未勾选项取消关联（不影响其它项目的关联）。 */
@@ -470,6 +486,14 @@ export function setProjectKnowledgeBases(projectId: string, kbIds: string[]): vo
     const names = all<{ name: string }>(`SELECT name FROM knowledge_bases WHERE project_id = ?`, [projectId]).map((r) => r.name);
     addActivity(projectId, "关联知识库", names.length ? `关联知识库：${names.join("、")}` : "取消关联全部知识库");
   });
+}
+
+/** 切换单个知识库的全局模式：与关联项目解耦，只控制是否对所有项目可见。 */
+export function setKnowledgeBaseGlobal(kbId: string, isGlobal: boolean): void {
+  run(
+    `UPDATE knowledge_bases SET is_global = ?, updated_at = ? WHERE id = ?`,
+    [isGlobal ? 1 : 0, nowIso(), kbId],
+  );
 }
 
 // ---------------- 用例 ----------------
@@ -504,9 +528,8 @@ function rowToCase(r: { case_json: string; status: string; project_id: string; u
   };
 }
 
-export function listTestCases(filter: CaseFilter = {}): Page<TestCaseRow> {
-  const page = filter.page ?? 1;
-  const pageSize = filter.pageSize ?? 5;
+/** 用例筛选条件：列表与「导出全部用例」共用，避免两处口径不一致。 */
+function caseFilterSql(filter: CaseFilter): { clause: string; params: unknown[] } {
   const where: string[] = [];
   const params: unknown[] = [];
   if (filter.projectId) {
@@ -525,7 +548,22 @@ export function listTestCases(filter: CaseFilter = {}): Page<TestCaseRow> {
     where.push(`tc.updated_at <= ?`);
     params.push(`${filter.updatedTo} 23:59:59`);
   }
-  const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
+  return { clause: where.length ? `WHERE ${where.join(" AND ")}` : "", params };
+}
+
+/** 当前筛选条件下的全部用例 ID（「导出范围：全部用例」使用）。 */
+export function listTestCaseIds(filter: CaseFilter = {}): string[] {
+  const { clause, params } = caseFilterSql(filter);
+  return all<{ id: string }>(
+    `SELECT tc.id FROM test_cases tc ${clause} ORDER BY ${caseOrderBy(filter)}`,
+    params,
+  ).map((r) => r.id);
+}
+
+export function listTestCases(filter: CaseFilter = {}): Page<TestCaseRow> {
+  const page = filter.page ?? 1;
+  const pageSize = filter.pageSize ?? 5;
+  const { clause, params } = caseFilterSql(filter);
   const total = get<{ c: number }>(`SELECT COUNT(*) AS c FROM test_cases tc ${clause}`, params)?.c ?? 0;
   const rows = all<{ case_json: string; status: string; project_id: string; updated_at: string; project_name: string }>(
     `SELECT tc.case_json, tc.status, tc.project_id, tc.updated_at, COALESCE(p.name,'') AS project_name
@@ -982,8 +1020,10 @@ export interface SummaryCounts {
   confirmed: number;
   /** 已接入的知识库总数。 */
   knowledgeBases: number;
-  /** 其中已关联项目的知识库数量（其余为全局知识）。 */
+  /** 其中已关联项目的知识库数量。 */
   knowledgeBasesLinked: number;
+  /** 开启全局模式的知识库数量。 */
+  knowledgeBasesGlobal: number;
 }
 
 export function summaryCounts(): SummaryCounts {
@@ -996,6 +1036,7 @@ export function summaryCounts(): SummaryCounts {
       get<{ c: number }>(
         `SELECT COUNT(*) AS c FROM knowledge_bases WHERE project_id IS NOT NULL AND project_id <> ''`,
       )?.c ?? 0,
+    knowledgeBasesGlobal: get<{ c: number }>(`SELECT COUNT(*) AS c FROM knowledge_bases WHERE is_global = 1`)?.c ?? 0,
   };
 }
 

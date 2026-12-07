@@ -12,6 +12,7 @@ export const ALL_KNOWLEDGE_BASE: KnowledgeBase = {
   description: null,
   category: "local-wiki",
   path: "",
+  is_global: true,
   chunk_count: 0,
   created_at: "",
   updated_at: "",

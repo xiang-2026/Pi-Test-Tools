@@ -1,7 +1,7 @@
 import { notFound } from "next/navigation";
 import KnowledgeDetailClient from "@/components/knowledge/KnowledgeDetailClient";
-import { getKbOverviewDesc, getKnowledgeBase, knowledgeBaseDetailStats, listAllProjects } from "@/lib/queries";
-import { resolveWikiDir, wikiDirCandidates } from "@/lib/knowledge-sync";
+import { getKbOverviewDesc, getKnowledgeBase, knowledgeBaseDetailStats } from "@/lib/queries";
+import { ensureKbDescription } from "@/lib/kb-summary";
 
 export const dynamic = "force-dynamic";
 
@@ -14,17 +14,12 @@ export default async function KnowledgeBaseDetailPage({
   const { id } = await params;
   const kb = getKnowledgeBase(id);
   if (!kb) notFound();
-  // 本地 wiki 显示实际落盘目录：存在时返回真实路径；未创建时按同规则给出预期路径。
-  const localDir = kb.category === "local-wiki" ? resolveWikiDir(kb.path ?? "") : null;
-  const localDirExpected =
-    kb.category === "local-wiki" ? (wikiDirCandidates(kb.path ?? "")[0] ?? "") : "";
+  // 存量库自愈：把系统生成的旧描述升级为「业务介绍 + 知识库目录」，用户手写描述不覆盖。
+  kb.description = ensureKbDescription(kb);
   return (
     <KnowledgeDetailClient
       kb={kb}
-      projects={listAllProjects()}
       stats={knowledgeBaseDetailStats(id)}
-      localDir={localDir}
-      localDirExpected={localDirExpected || null}
       descPlaceholder={getKbOverviewDesc()}
     />
   );

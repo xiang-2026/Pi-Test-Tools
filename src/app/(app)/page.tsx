@@ -151,7 +151,7 @@ export default function DashboardPage() {
             <div className="dash-stat-value">{counts.knowledgeBases}</div>
             <div className="dash-stat-meta">
               <span className="dash-chip">
-                {counts.knowledgeBasesLinked} 个关联项目 · {counts.knowledgeBases - counts.knowledgeBasesLinked} 个全局知识
+                {counts.knowledgeBasesLinked} 个关联项目 · {counts.knowledgeBasesGlobal} 个全局模式
               </span>
             </div>
           </article>

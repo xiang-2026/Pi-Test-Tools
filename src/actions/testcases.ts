@@ -1,7 +1,7 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { deleteTestCase, getTestCase, listTestCases, nextTestCaseId, saveTestCase, type CaseFilter } from "@/lib/queries";
+import { deleteTestCase, getTestCase, listTestCaseIds, listTestCases, nextTestCaseId, saveTestCase, type CaseFilter } from "@/lib/queries";
 import { ingestConfirmedCase } from "@/lib/knowledge";
 import { addActivity } from "@/lib/queries";
 import { EXPORT_FIELDS, toCsv, toExcelXml } from "@/lib/export";
@@ -10,6 +10,11 @@ import type { TestCase } from "@/lib/types";
 
 export async function fetchTestCasesAction(filter: CaseFilter) {
   return listTestCases(filter);
+}
+
+/** 「导出范围：全部用例」：按当前筛选条件返回全部用例 ID（不受分页限制）。 */
+export async function fetchAllTestCaseIdsAction(filter: CaseFilter) {
+  return listTestCaseIds(filter);
 }
 
 export async function getTestCaseAction(id: string) {

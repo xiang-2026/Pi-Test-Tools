@@ -102,6 +102,7 @@ export async function repairTestCases(input: RepairInput): Promise<RepairOutcome
     "5. 边界值必须成套给出（边界-1 / 边界 / 边界+1），写在 test_data 的具体值里。",
     "6. 信息不足导致无法判定时，**不要编造**：登记 pending_clarifications（T-xx，注意沿用输入中已有的编号）。",
     "7. 修复后仍要保证每个测试点至少 1 条用例覆盖（新用例的 linked_test_point_ids 必须指向真实测试点）。",
+    "8. 保留原用例的 source_knowledge（知识依据）：改写时不要丢弃，也不得新增「可用知识来源清单」之外的来源；该字段会被门禁核对。",
     "",
     unprotectedNote(uncovered),
     "### 门禁问题清单",

@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSyn
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { getKnowledgeBase } from "../queries";
 import { resolveWikiDir, resolveWikiDirForWrite } from "../knowledge-sync";
+import { KB_RAW_CATEGORIES, rawCategoryOf } from "./skeleton";
 import type { KnowledgeBase } from "../types";
 
 export const KB_RULES_FILES = ["CLAUDE.md", "AGENTS.md"] as const;
@@ -323,15 +324,14 @@ export function vaultRulesSnapshot(vault: KbVault): { rules: string | null; rule
 }
 
 /**
- * 聊天附件归档：把上传文档解析出的完整 Markdown（含全部图片引用）存入
- * Wiki/相关文档/上传文档/，作为知识库的溯源素材。目录同步会为其中的
- * ![](/api/files/...) 图片建立 wiki_images 索引并自动生成描述，
- * 同时解决附件内容在多轮对话（历史按 1800 字截断）后丢失的问题。
- * 写入失败不影响对话主流程，返回 null。
+ * 归档对话上传的附件：按文件名路由到 Raw 下的需求文档/接口文档/UI 设计稿/其他素材。
+ * Raw 只进不出、不参与目录同步；后续由 parseRawFileToWiki 解析生成 Wiki 模块页。
  */
 export function archiveChatAttachment(vault: KbVault, name: string, content: string): string | null {
   try {
-    const dir = join(vault.root, "Wiki", "相关文档", "上传文档");
+    const category = rawCategoryOf(name);
+    const rawDir = KB_RAW_CATEGORIES[category];
+    const dir = join(vault.root, rawDir);
     mkdirSync(dir, { recursive: true });
     const safe =
       name
@@ -340,16 +340,17 @@ export function archiveChatAttachment(vault: KbVault, name: string, content: str
         .trim()
         .slice(0, 60) || "附件";
     const ts = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, "");
-    const rel = `Wiki/相关文档/上传文档/${ts}-${safe}.md`;
+    const rel = `${rawDir}/${ts}-${safe}.md`;
     const file = join(vault.root, rel);
     if (!existsSync(file)) {
       writeFileSync(
         file,
         [
           "---",
-          `title: 上传归档 · ${safe}`,
-          "tags: [相关文档, 聊天上传]",
+          `title: 原始素材 · ${safe}`,
+          "tags: [Raw, 上传归档]",
           `原文件名: ${name}`,
+          `素材类型: ${category}`,
           `归档时间: ${new Date().toISOString()}`,
           "---",
           "",

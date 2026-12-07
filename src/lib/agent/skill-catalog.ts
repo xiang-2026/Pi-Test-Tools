@@ -1,7 +1,7 @@
 // 技能目录（服务端）：汇总技能并标注分类，供「系统设置 → 技能」的卡片目录展示。
 // 分类对齐 Cherry Studio 技能页（all / system / builtin 三个 scope 的做法）：
 // - 内置 · 工作流阶段：skills/<name>/SKILL.md（用例生产七个阶段，PRD §9.1）；
-// - 内置 · 知识库：.pi/skills/<name>/SKILL.md（ai-knowledge-base / kb-init / obsidian 等）；
+// - 内置 · 知识库：.pi/skills/<name>/SKILL.md（ai-knowledge-base / kb-chat / obsidian 等）；
 // - 拓展：skills-ext/<name>/SKILL.md——用户新增技能的约定目录，格式与内置一致，
 //   skill-loader 与 Pi 资源加载器都会加载该目录，因此拓展技能同样可以通过 /skill:<name> 调用。
 // 描述一律优先取 SKILL.md frontmatter 的 description，缺失时回退到 skills.ts 的内置元数据。

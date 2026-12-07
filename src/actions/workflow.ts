@@ -108,12 +108,26 @@ export async function persistCasesBatchAction(
   if (mode === "confirmed") {
     const snaps = getSnapshots(conversationId);
     const review = snaps.find((s) => s.stage === "testcase-review")?.data as ReviewReport | undefined;
+    // 可引用来源全集：与阶段编排同一口径（增强阶段全部命中，不按 RAG_TOP_K 截断），
+    // 落库前再算一次，防止绕过门禁把带编造来源的用例落库。
+    const ragData = snaps.find((s) => s.stage === "prd-to-rag-enhance")?.data as
+      | { retrieved_knowledge?: Array<{ source?: string }> }
+      | undefined;
+    const allowedSources = [
+      ...new Set(
+        (ragData?.retrieved_knowledge ?? [])
+          .map((k) => String(k?.source ?? "").trim())
+          .filter(Boolean),
+      ),
+    ];
     const gate =
       review?.quality_gate ??
       runQualityGate(
         cases,
         (snaps.find((s) => s.stage === "generate-testpoint")?.data as { test_points?: TestPoint[] } | undefined)?.test_points ?? [],
         (snaps.find((s) => s.stage === "prd-analysis")?.data as { requirements?: Array<{ id: string }> } | undefined)?.requirements,
+        undefined,
+        allowedSources,
       );
     if (!gate.passed) {
       const blockers = gate.findings.filter((f) => f.severity === "blocker");

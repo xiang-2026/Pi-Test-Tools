@@ -1,24 +1,30 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { statSync } from "node:fs";
-import { basename } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import {
   addActivity,
   allKnowledgeOptions,
-  createKnowledgeBase,
   getKnowledgeBase,
   listAllWikiPagesForKb,
   listKnowledgeBasePaths,
   listWikiImagesAllForKb,
   listWikiImagesForKb,
   renameKnowledgeBase,
+  setKnowledgeBaseGlobal,
   setProjectKnowledgeBases,
   type KnowledgeOption,
 } from "@/lib/queries";
 import type { WikiImageListItem } from "@/lib/types";
 import { deleteKnowledgeBaseData } from "@/lib/knowledge";
-import { ensureKbCarrierFile, pickFolderNative } from "@/lib/knowledge-folder";
+import { removeStoreDir } from "@/lib/kb-store";
+import { pickFolderNative } from "@/lib/knowledge-folder";
+import {
+  createKnowledgeBaseFromFolder,
+  planPickedFolder,
+  type CreateKnowledgeBaseFromFolderResult,
+  type PickedFolderInfo,
+} from "@/lib/kb-create";
 import {
   KB_CHAT_SUGGESTIONS_DEFAULT,
   KB_CHAT_SUGGESTIONS_KEY,
@@ -60,84 +66,41 @@ export async function setProjectKnowledgeBasesAction(projectId: string, kbIds: s
   revalidatePath("/knowledge-base");
 }
 
+/** 切换单个知识库生效范围：项目模式绑定 projectId，全局模式传 null。 */
+export async function setKnowledgeBaseGlobalAction(kbId: string, isGlobal: boolean) {
+  setKnowledgeBaseGlobal(kbId, isGlobal);
+  revalidatePath("/projects");
+  revalidatePath("/knowledge-base");
+  revalidatePath(`/knowledge-base/${kbId}`);
+}
+
 export async function getKnowledgeBaseAction(id: string) {
   return getKnowledgeBase(id);
 }
 
-export interface CreateKnowledgeBaseFromFolderResult {
-  id: string;
-  name: string;
-  path: string;
-  /** 本次创建的载体文件（已存在或目录非空时为 null）。 */
-  createdFile: string | null;
-}
+export type { CreateKnowledgeBaseFromFolderResult, PickedFolderInfo };
 
 /**
- * 选择结果：
- * - existing：路径已绑定知识库，本次会话直接引用，不新建；
- * - new：新路径，弹窗确认后作为空知识库初始化。
- */
-export type PickedFolderInfo =
-  | { kind: "existing"; id: string; path: string; name: string }
-  | { kind: "new"; path: string; name: string };
-
-/** 校验新路径是否可作为空知识库初始化（存在、非重名、未被占用），返回知识库名称。 */
-function validateNewFolderPath(path: string): string {
-  try {
-    if (!statSync(path).isDirectory()) throw new Error("所选路径不是文件夹");
-  } catch (err) {
-    throw new Error(`所选路径不可用：${(err as Error).message}`);
-  }
-  const name = basename(path).slice(0, 60) || "新建知识库";
-  if (allKnowledgeOptions().some((kb) => kb.name === name)) {
-    throw new Error(`知识库「${name}」已存在，请换一个文件夹`);
-  }
-  const duplicated = listKnowledgeBasePaths().find(
-    (kb) => (kb.path ?? "").replace(/\\/g, "/").replace(/\/+$/, "") === path,
-  );
-  if (duplicated) throw new Error(`该目录已被知识库「${duplicated.name}」使用`);
-  return name;
-}
-
-/**
- * 吊起原生文件夹选择器（Finder，可新建文件夹）：
- * 已绑定的路径返回现有知识库供本次会话引用；新路径校验后返回信息，交由前端弹窗确认。
+ * 吊起原生文件夹选择器（Finder，可新建文件夹），并给出「复制入库」计划：
+ * 已建过知识库的来源目录返回现有知识库供本次会话引用；新目录返回目标存储位置与复制规模，
+ * 交由前端弹窗确认。此函数不产生任何写操作。
  */
 export async function pickKnowledgeBaseFolderAction(): Promise<PickedFolderInfo> {
-  const path = (await pickFolderNative()).replace(/\/+$/, "");
-  const existing = listKnowledgeBasePaths().find(
-    (kb) => (kb.path ?? "").replace(/\\/g, "/").replace(/\/+$/, "") === path,
-  );
-  if (existing) {
-    return { kind: "existing", id: existing.id, path, name: existing.name };
-  }
-  return { kind: "new", path, name: validateNewFolderPath(path) };
+  return planPickedFolder(await pickFolderNative());
 }
 
 /**
- * 确认后创建空知识库：在所选目录内确保载体文件存在后创建本地 wiki 知识库并同步；
- * 同步失败回滚知识库记录。
+ * 确认后创建知识库（Server Action 入口，兼容旧调用）：
+ * 复制 → 建记录 → 初始化编排（规则索引 / 拆分同步 / 图片描述 / 图谱）。
+ * 需要进度反馈时使用 /api/kb-create SSE 路由。
  */
-export async function createKnowledgeBaseFromFolderAction(pathInput: string): Promise<CreateKnowledgeBaseFromFolderResult> {
-  const path = pathInput.trim().replace(/\/+$/, "");
-  const name = validateNewFolderPath(path);
-  const createdFile = ensureKbCarrierFile(path, name);
-  const kbId = createKnowledgeBase({
-    project_id: null,
-    name,
-    description: `本地 wiki，目录：${path}`,
-    category: "local-wiki",
-    path,
-  });
-  try {
-    await syncKnowledgeBaseFromPath(kbId);
-  } catch (err) {
-    deleteKnowledgeBaseData(kbId);
-    throw err;
-  }
+export async function createKnowledgeBaseFromFolderAction(
+  pathInput: string,
+): Promise<CreateKnowledgeBaseFromFolderResult> {
+  const created = await createKnowledgeBaseFromFolder(pathInput);
   revalidatePath("/knowledge-base");
-  revalidatePath(`/knowledge-base/${kbId}`);
-  return { id: kbId, name, path, createdFile };
+  revalidatePath(`/knowledge-base/${created.id}`);
+  return created;
 }
 
 /** 重命名知识库（侧边栏右键菜单）。 */
@@ -147,14 +110,30 @@ export async function renameKnowledgeBaseAction(id: string, name: string): Promi
   revalidatePath(`/knowledge-base/${id}`);
 }
 
-/** 移除知识库及其派生数据（侧边栏右键菜单）；绑定目录与上传副本保留。 */
-export async function deleteKnowledgeBaseAction(id: string): Promise<void> {
+/**
+ * 移除知识库及其派生数据（侧边栏右键菜单）。
+ * 项目存储区（data/wiki）内的本地副本一并删除；外部源目录不受影响（removeStoreDir 只处理存储区内路径）。
+ * 返回 storageRemoved 供前端提示是否同时删除了文件。
+ */
+export async function deleteKnowledgeBaseAction(id: string): Promise<{ storageRemoved: boolean }> {
   const kb = getKnowledgeBase(id);
   if (!kb) throw new Error("知识库不存在");
+  const storedPath = (kb.path ?? "").trim();
   deleteKnowledgeBaseData(id);
-  addActivity(kb.project_id, "移除知识库", `移除知识库「${kb.name}」`);
+
+  // adopt 模式下多个知识库可能绑定同一目录：仍有引用时保留，避免误删共享副本。
+  const stillReferenced = storedPath
+    ? listKnowledgeBasePaths().some((item) => (item.path ?? "").trim() === storedPath)
+    : false;
+  const storageRemoved =
+    storedPath && !stillReferenced
+      ? removeStoreDir(isAbsolute(storedPath) ? storedPath : resolve(process.cwd(), storedPath))
+      : false;
+
+  addActivity(kb.project_id, "移除知识库", `移除知识库「${kb.name}」${storageRemoved ? "及其本地副本" : ""}`);
   revalidatePath("/knowledge-base");
   revalidatePath(`/knowledge-base/${id}`);
+  return { storageRemoved };
 }
 
 /** 知识库详情页 / 图片面板：图片列表。 */

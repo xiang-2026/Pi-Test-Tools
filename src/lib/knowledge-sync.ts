@@ -4,7 +4,8 @@
 // - 图片复制到 data/uploads/kb/<kbId>/，Markdown 引用重写为 /api/files URL；
 // - 页面链接（out_links/in_links）与 wiki_links 索引在同步结束后统一重建；
 // - 增量：文件内容哈希未变化则跳过；文件删除后软删除页面并清理分块。
-// 浏览器目录选择器只能拿到文件夹名，因此相对路径按 KB_LOCAL_ROOT（默认 ./data/wiki）解析。
+// 绑定目录的解析顺序见 wikiDirCandidates：绝对路径原样使用，项目内相对路径（data/wiki/<名>）优先，
+// 历史遗留的「仅有目录名」路径再回退到 KB_LOCAL_ROOT。
 
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
@@ -39,7 +40,8 @@ import { ensureUploadsDir, uploadUrl } from "./uploads";
 
 const DEFAULT_LOCAL_ROOT = "./data/wiki";
 const MAX_DEPTH = 4;
-const MAX_FILES = 200;
+/** 单次同步最多扫描的文件数（与 KB_STORE_MAX_FILES 不同：这里限制的是索引量）。 */
+export const SYNC_MAX_FILES = 200;
 
 const IMAGE_EXT = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff"]);
 const ALL_EXT = new Set(
@@ -78,12 +80,23 @@ interface ImageMeta {
   source?: string;
 }
 
-/** 知识库绑定目录的候选绝对路径：绝对路径直接使用；相对名称依次尝试 KB_LOCAL_ROOT 与当前工作目录。 */
+/**
+ * 知识库绑定目录的候选绝对路径：
+ * - 绝对路径（历史数据 / 直接绑定外部目录）原样使用；
+ * - 项目内相对路径（`data/wiki/<目录名>`，新建成知识库的标准形态）先按项目根解析；
+ * - 兼容历史的「仅有目录名」相对路径：再回退到 KB_LOCAL_ROOT（默认 ./data/wiki）。
+ */
 export function wikiDirCandidates(path: string): string[] {
   const p = path.trim().replace(/[\\/]+$/, "");
   if (!p) return [];
+  if (isAbsolute(p)) return [p];
   const root = process.env.KB_LOCAL_ROOT?.trim() || DEFAULT_LOCAL_ROOT;
-  return isAbsolute(p) ? [p] : [resolve(process.cwd(), root, p), resolve(process.cwd(), p)];
+  const fromProject = resolve(process.cwd(), p);
+  const fromLegacyRoot = resolve(process.cwd(), root, p);
+  if (fromProject === fromLegacyRoot) return [fromProject];
+  // 带目录层级（data/wiki/xxx）= 项目内存储区路径，按项目根解析；裸目录名 = 历史形态，仍按 KB_LOCAL_ROOT 解析，
+  // 避免 resolveWikiDirForWrite 把历史知识库的目录建到项目根下。
+  return p.includes("/") ? [fromProject, fromLegacyRoot] : [fromLegacyRoot, fromProject];
 }
 
 /** 解析知识库绑定的目录：绝对路径直接使用；相对名称依次尝试 KB_LOCAL_ROOT 与当前工作目录。 */
@@ -117,7 +130,7 @@ const VAULT_META_FILES = new Set(["AGENTS.md"]);
 const VAULT_RAW_DIR = "Raw";
 
 function walk(root: string, dir: string, depth: number, out: string[]): void {
-  if (depth > MAX_DEPTH || out.length >= MAX_FILES) return;
+  if (depth > MAX_DEPTH || out.length >= SYNC_MAX_FILES) return;
   let entries: string[];
   try {
     entries = readdirSync(dir);
@@ -144,7 +157,7 @@ function walk(root: string, dir: string, depth: number, out: string[]): void {
       const ext = extname(name).toLowerCase();
       if (DOC_EXT.has(ext) || IMAGE_EXT.has(ext)) out.push(full);
     }
-    if (out.length >= MAX_FILES) return;
+    if (out.length >= SYNC_MAX_FILES) return;
   }
 }
 
@@ -242,7 +255,10 @@ function copyImageToUploads(file: string, kbId: string): string {
 const syncingKbs = new Set<string>();
 
 /** 同步本地 wiki 知识库：扫描绑定目录，按 WeKnora 页面模型写入文档、图片与页面链接。 */
-export async function syncKnowledgeBaseFromPath(kbId: string, options: { force?: boolean } = {}): Promise<WikiSyncResult> {
+export async function syncKnowledgeBaseFromPath(
+  kbId: string,
+  options: { force?: boolean; skipAutoHooks?: boolean } = {},
+): Promise<WikiSyncResult> {
   if (syncingKbs.has(kbId)) throw new Error("该知识库正在同步中，请稍候再试");
   syncingKbs.add(kbId);
   try {
@@ -252,7 +268,10 @@ export async function syncKnowledgeBaseFromPath(kbId: string, options: { force?:
   }
 }
 
-async function doSyncKnowledgeBase(kbId: string, options: { force?: boolean }): Promise<WikiSyncResult> {
+async function doSyncKnowledgeBase(
+  kbId: string,
+  options: { force?: boolean; skipAutoHooks?: boolean },
+): Promise<WikiSyncResult> {
   const kb = get<{ id: string; name: string; path: string | null; category: string | null; project_id: string | null }>(
     `SELECT id, name, path, category, project_id FROM knowledge_bases WHERE id = ?`,
     [kbId],
@@ -262,7 +281,8 @@ async function doSyncKnowledgeBase(kbId: string, options: { force?: boolean }): 
   const dir = resolveWikiDir(kb.path ?? "");
   if (!dir) {
     throw new Error(
-      `未找到目录「${kb.path ?? ""}」。请填写绝对路径，或在 .env 中配置 KB_LOCAL_ROOT 指向存放 wiki 文件夹的根目录`,
+      `未找到知识库目录「${kb.path ?? ""}」。新建知识库会把所选目录复制到项目的知识库存储区（默认 data/wiki），` +
+        `若目录被手动删除，请重新创建知识库或恢复该目录后重试。`,
     );
   }
 
@@ -313,6 +333,9 @@ async function doSyncKnowledgeBase(kbId: string, options: { force?: boolean }): 
         if (/\.(md|markdown)$/i.test(rel)) {
           backfillWikiPageFrontmatter(kbId, rel, existing.page_metadata, new TextDecoder().decode(bytes));
         }
+        // 元文件（CLAUDE.md / README.md）只做页面展示，不参与检索：历史库已有分块时一并清掉，
+        // 避免规则与索引文本稀释知识检索结果。
+        if (META_FILE_NAMES.has(rel)) removeChunksBySource(kbId, rel);
         result.skipped.push(`${rel}（未变化）`);
         continue;
       }
@@ -329,8 +352,11 @@ async function doSyncKnowledgeBase(kbId: string, options: { force?: boolean }): 
       const rewritten = rewriteImages(rawMarkdown, rel, dir, kbId, referencedImages);
       const title = META_FILE_NAMES.has(rel) ? pageName(rel) : titleFromMarkdown(rewritten.markdown, pageName(rel));
       const body = stripFrontmatter(rewritten.markdown);
-      const sections = splitMarkdownSections(rewritten.markdown);
-      if (!sections.length) {
+      // 元文件（CLAUDE.md / README.md）只保留页面用于展示，不生成检索分块：
+      // Wiki 才是唯一检索入口，规则与索引文本不应参与召回。
+      const isMetaFile = META_FILE_NAMES.has(rel);
+      const sections = isMetaFile ? [] : splitMarkdownSections(rewritten.markdown);
+      if (!isMetaFile && !sections.length) {
         removeChunksBySource(kbId, rel);
         deleteWikiSource(kbId, rel);
         result.skipped.push(`${rel}（未解析出可检索内容）`);
@@ -498,9 +524,12 @@ async function doSyncKnowledgeBase(kbId: string, options: { force?: boolean }): 
     console.warn("[knowledge-sync] 图谱重建失败:", (err as Error).message);
   }
   // 异步自动构建：同步（含手动同步按钮）总是挂号后台图谱重建，全缓存来源秒级跳过后仍会重算节点/边。
-  result.graphAutoBuild = scheduleAutoGraphBuild(kbId, { force: true });
-  // 异步自动描述：同步总是挂号后台图片描述，已描述图片缓存命中跳过。
-  result.imageAutoCaption = scheduleAutoCaption(kbId, { force: true });
+  // 初始化编排会自行串行执行图谱与图片描述，传 skipAutoHooks 避免同一任务被并发触发。
+  if (!options.skipAutoHooks) {
+    result.graphAutoBuild = scheduleAutoGraphBuild(kbId, { force: true });
+    // 异步自动描述：轻量同步只补未描述图片（缓存命中跳过）；强制重建忽略既有描述全部重跑。
+    result.imageAutoCaption = scheduleAutoCaption(kbId, { force: !!options.force });
+  }
   return result;
 }
 

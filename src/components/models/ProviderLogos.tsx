@@ -1,49 +1,36 @@
-// 内置模型供应商的行内品牌字标（设置页模型列表使用）。
-// 以品牌主色 wordmark 呈现，size 为高度；宽度按字标比例换算，textLength 保证布局稳定。
+// 内置模型供应商的彩色图标（设置页模型列表与详情使用）。
+// 资源来自 LobeHub Icons（https://github.com/lobehub/lobe-icons，MIT 许可），
+// 已随项目存放在 public/provider-icons/，运行时按静态图片加载，不依赖外部 CDN。
 interface LogoProps {
   size?: number;
 }
 
-function WordmarkLogo({ size = 16, text, color, ratio }: LogoProps & { text: string; color: string; ratio: number }) {
-  const h = size;
-  const w = Math.round(size * ratio);
+function ProviderImg({ size = 16, src }: LogoProps & { src: string }) {
   return (
-    <svg
-      width={w}
-      height={h}
-      viewBox={`0 0 ${ratio * 24} 24`}
-      role="img"
-      aria-label={text}
+    <img
+      src={src}
+      width={size}
+      height={size}
+      alt=""
       aria-hidden="true"
-      focusable="false"
-    >
-      <text
-        x="50%"
-        y="17.5"
-        textAnchor="middle"
-        textLength={ratio * 24 - 2}
-        lengthAdjust="spacingAndGlyphs"
-        fill={color}
-        style={{ font: "800 15px 'PingFang SC', Inter, -apple-system, system-ui, sans-serif", letterSpacing: "-0.2px" }}
-      >
-        {text}
-      </text>
-    </svg>
+      draggable={false}
+      style={{ display: "block", objectFit: "contain", flex: "none" }}
+    />
   );
 }
 
 export function DeepSeekLogo({ size = 16 }: LogoProps) {
-  return <WordmarkLogo size={size} text="DeepSeek" color="#4D6BFE" ratio={3.6} />;
+  return <ProviderImg size={size} src="/provider-icons/deepseek.svg" />;
 }
 
 export function QwenLogo({ size = 16 }: LogoProps) {
-  return <WordmarkLogo size={size} text="Qwen" color="#6236FF" ratio={2.3} />;
+  return <ProviderImg size={size} src="/provider-icons/qwen.svg" />;
 }
 
 export function SiliconFlowLogo({ size = 16 }: LogoProps) {
-  return <WordmarkLogo size={size} text="SiliconFlow" color="#5865F2" ratio={4.4} />;
+  return <ProviderImg size={size} src="/provider-icons/siliconflow.svg" />;
 }
 
 export function BigModelLogo({ size = 16 }: LogoProps) {
-  return <WordmarkLogo size={size} text="BigModel" color="#3E5CFA" ratio={3.4} />;
+  return <ProviderImg size={size} src="/provider-icons/bigmodel.svg" />;
 }

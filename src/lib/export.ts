@@ -3,16 +3,15 @@ import type { TestCase } from "./types";
 export interface ExportField {
   key: string;
   label: string;
-  /** 入参可能是 TestCase（生成阶段）或 TestCaseRow（列表，带 display_id）。 */
-  get: (tc: TestCase & { display_id?: string }) => string;
+  /** 入参可能是 TestCase（生成阶段）或 TestCaseRow（列表，带 display_id / 关联项目 / 更新时间）。 */
+  get: (tc: TestCase & { display_id?: string; project_name?: string; updated_at?: string }) => string;
 }
 
-// 用例导出可选字段（对应“用例导出详情弹窗”中的字段勾选）
+// 用例导出可选字段：与「用例管理」列表列一一对应（同名称、同顺序）
 export const EXPORT_FIELDS: ExportField[] = [
-  { key: "id", label: "用例ID", get: (t) => t.display_id ?? t.id },
+  { key: "id", label: "ID", get: (t) => t.display_id ?? t.id },
   { key: "name", label: "用例描述", get: (t) => t.name },
-  { key: "module", label: "模块", get: (t) => t.module },
-  { key: "priority", label: "用例级别", get: (t) => t.priority },
+  { key: "module", label: "所属模块", get: (t) => t.module },
   {
     key: "preconditions",
     label: "前置条件",
@@ -28,38 +27,22 @@ export const EXPORT_FIELDS: ExportField[] = [
     label: "预期结果",
     get: (t) => t.steps.map((s) => `${s.step}.${s.expected}`).join("\n"),
   },
-  {
-    key: "test_data",
-    label: "测试数据",
-    get: (t) => Object.entries(t.test_data).map(([k, v]) => `${k}:${String(v)}`).join("; "),
-  },
-  { key: "postconditions", label: "后置条件", get: (t) => t.postconditions.join("; ") },
-  { key: "linked", label: "关联测试点", get: (t) => t.linked_test_point_ids.join(", ") },
-  { key: "status", label: "状态", get: (t) => STATUS_LABEL[t.status] ?? t.status },
-  { key: "version", label: "版本", get: (t) => `v${t.version}` },
+  { key: "priority", label: "等级", get: (t) => t.priority },
+  { key: "project", label: "关联项目", get: (t) => t.project_name ?? "" },
+  { key: "updated", label: "更新时间", get: (t) => t.updated_at ?? "" },
 ];
-
-export const STATUS_LABEL: Record<string, string> = {
-  draft: "草稿",
-  reviewing: "评审中",
-  confirmed: "已确认",
-  published: "已发布",
-};
 
 // 导出列宽（Excel 字符宽度单位），未指定的字段给默认值；导出时换算为磅。
 const FIELD_WIDTH_CHARS: Record<string, number> = {
   id: 15,
   name: 45,
   module: 14,
-  priority: 12,
   preconditions: 28,
   steps: 28,
   expected: 28,
-  test_data: 20,
-  postconditions: 20,
-  linked: 16,
-  status: 10,
-  version: 8,
+  priority: 10,
+  project: 16,
+  updated: 20,
 };
 
 /** Excel 字符宽度 → 磅（默认字体约 7px/字符 + 5px 边距，px * 0.75 = pt）。 */

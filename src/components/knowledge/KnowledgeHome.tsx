@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useRouter } from "next/navigation";
 import Markdown from "@/components/Markdown";
 import Popconfirm from "@/components/ui/Popconfirm";
 import { useToast } from "@/components/ui/Toast";
@@ -9,7 +9,6 @@ import { slug } from "@/lib/markdown";
 import { streamSse } from "@/lib/sse";
 import KnowledgeChatPage, { KB_PENDING_ATTACHMENT_KEY } from "@/components/knowledge/KnowledgeChatPage";
 import NavIcon from "@/components/layout/NavIcon";
-import KnowledgeInitPanel from "@/components/knowledge/KnowledgeInitPanel";
 import { ALL_KNOWLEDGE_BASE } from "@/lib/knowledge-all";
 import {
   createWikiFolderAction,
@@ -25,7 +24,6 @@ import {
 } from "@/actions/knowledge";
 import type {
   KnowledgeBase,
-  Project,
   WikiPageDetailItem,
   WikiPageListItem,
 } from "@/lib/types";
@@ -160,21 +158,18 @@ function stripFrontmatter(content: string): string {
 /**
  * 知识库页面组件，两种模式：
  * - kbId 提供（知识库详情页）：三栏工作台（目录树 + 文件内容 + Pi 对话）；
- * - kbId 缺省（/knowledge-base 首页）：知识库列表 + Pi 初始化入口。
+ * - kbId 缺省（/knowledge-base 首页）：跨全部知识库的 Pi 对话入口。
  */
 export default function KnowledgeHome({
-  projects,
   kbId,
   jumpTo,
 }: {
-  projects: Project[];
   kbId?: string;
   /** 图谱标签跳转：打开指定路径的页面；nonce 递增保证同页重复触发 */
   jumpTo?: { path: string; nonce: number } | null;
 }) {
   const toast = useToast();
   const router = useRouter();
-  const searchParams = useSearchParams();
   const [selectedKbId, setSelectedKbId] = useState<string | null>(kbId ?? null);
   const [selectedKb, setSelectedKb] = useState<KnowledgeBase | null>(null);
   const [pages, setPages] = useState<WikiPageListItem[]>([]);
@@ -606,46 +601,24 @@ export default function KnowledgeHome({
     );
   };
 
-  // ---------- 首页模式：Pi 原生对话（跨全部知识库）；?init=1 为初始创建页 ----------
+  // ---------- 首页模式：Pi 原生对话（跨全部知识库） ----------
   if (!kbId) {
-    const initMode = searchParams.get("init") === "1";
     return (
       <div className="page kb-home-chat-page">
-        {initMode && (
-          <header className="kb-home-chat-head">
-            <div className="kb-home-chat-head-row">
-              <button className="link-btn link-back" onClick={() => router.replace("/knowledge-base")}>
-                <NavIcon name="arrow-left" size={13} /> 返回知识库对话
-              </button>
-            </div>
-          </header>
-        )}
-        {initMode ? (
-          <div className="kb-home-init-body">
-            <KnowledgeInitPanel
-              projects={projects}
-              onCreated={(createdId) => {
-                window.dispatchEvent(new Event("tcs:kb-changed"));
-                router.push(`/knowledge-base/${encodeURIComponent(createdId)}`);
-              }}
-            />
-          </div>
-        ) : (
-          <div className="kb-home-chat-body">
-            {/* 入口模式：输入问题点发送后跳转独立对话页（?kb=<所选知识库，未选择时为 all> + ?q= 自动发送） */}
-            <KnowledgeChatPage
-              kb={ALL_KNOWLEDGE_BASE}
-              entryOnly
-              onLaunch={(question, kbId, attachments) => {
-                // 上传的附件经 sessionStorage 带入对话页，随首条消息一并发送（数组，兼容旧单对象读取）。
-                if (attachments?.length) {
-                  sessionStorage.setItem(KB_PENDING_ATTACHMENT_KEY, JSON.stringify(attachments));
-                }
-                router.push(`/knowledge-base/chat?kb=${encodeURIComponent(kbId)}&q=${encodeURIComponent(question)}`);
-              }}
-            />
-          </div>
-        )}
+        <div className="kb-home-chat-body">
+          {/* 入口模式：输入问题点发送后跳转独立对话页（?kb=<所选知识库，未选择时为 all> + ?q= 自动发送） */}
+          <KnowledgeChatPage
+            kb={ALL_KNOWLEDGE_BASE}
+            entryOnly
+            onLaunch={(question, kbId, attachments) => {
+              // 上传的附件经 sessionStorage 带入对话页，随首条消息一并发送（数组，兼容旧单对象读取）。
+              if (attachments?.length) {
+                sessionStorage.setItem(KB_PENDING_ATTACHMENT_KEY, JSON.stringify(attachments));
+              }
+              router.push(`/knowledge-base/chat?kb=${encodeURIComponent(kbId)}&q=${encodeURIComponent(question)}`);
+            }}
+          />
+        </div>
       </div>
     );
   }
@@ -771,7 +744,8 @@ export default function KnowledgeHome({
             <div className="kb-wb-overview">
               <h2 className="kb-panel-title">{selectedKb?.name ?? "知识库"}</h2>
               <div className="kb-meta-grid">
-                <div className="kb-meta-item"><span>关联项目</span><b>{selectedKb?.project_name ?? "全局知识"}</b></div>
+                <div className="kb-meta-item"><span>关联项目</span><b>{selectedKb?.project_name ?? (selectedKb?.is_global ? "全局知识" : "未关联项目")}</b></div>
+                <div className="kb-meta-item"><span>全局模式</span><b>{selectedKb?.is_global ? "已开启（所有项目可检索）" : "未开启"}</b></div>
                 <div className="kb-meta-item"><span>类型</span><b>{selectedKb?.category === "online" ? "在线知识库" : "本地 wiki"}</b></div>
                 <div className="kb-meta-item"><span>路径</span><b>{selectedKb?.path || "—"}</b></div>
                 <div className="kb-meta-item"><span>页面</span><b>{pages.length} 页</b></div>
@@ -927,7 +901,7 @@ export default function KnowledgeHome({
                       {detail.out_links.map((s) => (
                         <button
                           key={s}
-                          className="kb-init-example wiki-viewer-link-chip"
+                          className="kb-link-chip wiki-viewer-link-chip"
                           onClick={() => {
                             const target = pages.find((p) => p.slug === s);
                             if (target) void openPage(target.path);
@@ -944,7 +918,7 @@ export default function KnowledgeHome({
                       {detail.in_links.map((s) => (
                         <button
                           key={s}
-                          className="kb-init-example wiki-viewer-link-chip"
+                          className="kb-link-chip wiki-viewer-link-chip"
                           onClick={() => {
                             const target = pages.find((p) => p.slug === s);
                             if (target) void openPage(target.path);
@@ -963,7 +937,7 @@ export default function KnowledgeHome({
                   {detail.dangling_links.map((target) => (
                     <button
                       key={target}
-                      className="kb-init-example kb-dangling-chip"
+                      className="kb-link-chip kb-dangling-chip"
                       onClick={() => startCreate({ title: target, content: "" })}
                     >
                       <NavIcon name="plus" size={11} /> {target}

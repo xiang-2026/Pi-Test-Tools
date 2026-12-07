@@ -14,6 +14,19 @@ function resolveDbPath(): string {
   return resolve(process.cwd(), configured);
 }
 
+/** 已存在向量表声明的维度（vec0 建表语句里固定写死 FLOAT[n]）；表不存在时返回 null。 */
+function existingVecDim(db: DatabaseSync): number | null {
+  try {
+    const row = db.prepare("SELECT sql FROM sqlite_master WHERE name = 'knowledge_vectors'").get() as
+      | { sql?: string }
+      | undefined;
+    const m = row?.sql?.match(/FLOAT\s*\[\s*(\d+)\s*\]/i);
+    return m ? Number(m[1]) : null;
+  } catch {
+    return null;
+  }
+}
+
 function openDatabase(): DatabaseSync {
   const path = resolveDbPath();
   const dir = dirname(path);
@@ -31,6 +44,17 @@ function openDatabase(): DatabaseSync {
   let vecEnabled = false;
   try {
     sqliteVec.load(db);
+    // vec0 虚拟表的维度写死在建表语句里（FLOAT[n]），CREATE IF NOT EXISTS 不会因 EMBEDDING_DIM
+    // 变化而重建。维度改了却沿用旧表，写入时会被 vec 层拒绝或静默错位——这里显式检测并重建：
+    // drop 旧表 + 清空 knowledge_chunks.embedding，随后由用户重新同步知识库灌入新向量。
+    const previousDim = existingVecDim(db);
+    if (previousDim !== null && previousDim !== EMBEDDING_DIM) {
+      db.exec("DROP TABLE knowledge_vectors");
+      db.exec("UPDATE knowledge_chunks SET embedding = NULL");
+      console.warn(
+        `[sqlite-vec] 向量维度由 ${previousDim} 变更为 ${EMBEDDING_DIM}，已重建向量表并清空旧向量；请重新同步知识库以重建索引。`,
+      );
+    }
     db.exec(vecSchemaSql(EMBEDDING_DIM));
     vecEnabled = true;
   } catch (err) {

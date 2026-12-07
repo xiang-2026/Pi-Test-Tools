@@ -13,7 +13,6 @@ function pad2(n: number) {
 export default function HelpClient({ pages }: { pages: HelpPage[] }) {
   const [index, setIndex] = useState(0);
   const [activeId, setActiveId] = useState<string>("");
-  const [voted, setVoted] = useState<"yes" | "no" | null>(null);
   const [copied, setCopied] = useState(false);
   const mainRef = useRef<HTMLDivElement>(null);
   const page = pages[index];
@@ -36,7 +35,6 @@ export default function HelpClient({ pages }: { pages: HelpPage[] }) {
         return;
       }
       setIndex(i);
-      setVoted(null);
       setActiveId("");
       mainRef.current?.scrollTo({ top: 0 });
       const slug = pages[i]?.slug;
@@ -146,29 +144,6 @@ export default function HelpClient({ pages }: { pages: HelpPage[] }) {
                 </button>
               </div>
               <Markdown source={page.content} />
-
-              <div className="help-feedback">
-                <span>这份文档对您有帮助吗？</span>
-                <div className="help-feedback-btns">
-                  <button
-                    className={`help-feedback-btn${voted === "yes" ? " voted" : ""}`}
-                    onClick={() => setVoted("yes")}
-                    disabled={voted !== null}
-                  >
-                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M7 10v12" /><path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z" /></svg>
-                    有帮助
-                  </button>
-                  <button
-                    className={`help-feedback-btn${voted === "no" ? " voted" : ""}`}
-                    onClick={() => setVoted("no")}
-                    disabled={voted !== null}
-                  >
-                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M17 14V2" /><path d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3.13 3.13 0 0 1-3-3.88Z" /></svg>
-                    无帮助
-                  </button>
-                </div>
-                {voted && <span className="help-feedback-done">感谢您的反馈</span>}
-              </div>
 
               <div className="help-pager">
                 {prev ? (

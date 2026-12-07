@@ -67,6 +67,47 @@ npm run dev               # http://localhost:3000
 
 > 注意：`next dev` 与 `next build` 共用 `.next` 目录。运行 `npm run build` 前请先停止 dev server，否则 dev 页面的 CSS/JS 静态资源会被生产构建覆盖，表现为页面无样式、控制台出现 `_next/static/...` 404。
 
+## 构建脚本（区分生产 / 测试开发）
+
+除一键启动外，项目提供 [build.sh](build.sh) 用于手动控制构建流程，按模式区分生产与测试/开发：
+
+```bash
+bash build.sh [prod|dev] [选项]
+```
+
+| 模式 | 命令 | 说明 |
+|---|---|---|
+| 生产（默认） | `bash build.sh` 或 `bash build.sh prod` | `NODE_ENV=production`；默认执行 TypeScript 类型检查；依赖缺失或 `--install` 时用 `npm ci` 严格按 lockfile 安装 |
+| 测试 / 开发 | `bash build.sh dev` | `APP_ENV=development`；默认跳过类型检查（更快）；依赖缺失或 `--install` 时用 `npm install` |
+
+选项：
+
+| 参数 | 说明 |
+|---|---|
+| `--clean` | 构建前清理 `.next` 目录 |
+| `--install` | 强制重新安装依赖 |
+| `--skip-typecheck` | 跳过类型检查（生产默认开启时使用） |
+| `--typecheck` | 强制执行类型检查（开发默认跳过时使用） |
+| `--env-file <path>` | 指定环境变量文件（覆盖默认选择） |
+| `--start` | 构建完成后立即启动服务（prod 走 `next start`，dev 走 `next dev`） |
+| `--port <N>` | 配合 `--start` 指定端口（默认 3000） |
+| `-h` / `--help` | 查看帮助 |
+
+环境变量文件加载优先级：生产 `.env.production.local` → `.env.production` → `.env`；开发 `.env.development.local` → `.env.development` → `.env.local` → `.env`。也可用 `--env-file` 直接指定。
+
+示例：
+
+```bash
+bash build.sh prod --clean --start   # 清理缓存 → 生产构建 → 启动服务
+bash build.sh dev --typecheck        # 测试构建并执行类型检查
+```
+
+说明：
+
+- 脚本要求 Node.js ≥ 22.19，优先使用系统 Node，否则自动复用 `start.sh` 下载到 `.runtime/` 的便携运行时。
+- 构建完成后校验 `.next/BUILD_ID` 并输出构建耗时；`dev` 模式构建时通过 `APP_ENV` 区分环境，避免破坏 Next.js 构建行为。
+- 同样受上文注意约束：构建前请先停止正在运行的 dev server。
+
 ## 页面与功能（对应 PRD §5）
 
 | 页面 | 路由 | 功能 |
@@ -75,7 +116,7 @@ npm run dev               # http://localhost:3000
 | 用例生成 | `/production` | 对话驱动的工作流：需求解析→澄清→拆解→知识库检索→测试点→用例→评审→确认；阶段产出可编辑/锁定；需求三种输入方式 |
 | 用例管理 | `/test-cases` | 筛选、编辑、删除（二次确认）、重新生产、用例导出（选字段 + Excel/CSV） |
 | 项目管理 | `/projects` | 筛选、新建/编辑弹窗（负责人多角色、必填校验）、项目PRD 在线编辑、删除二次确认 |
-| 知识库管理 | `/knowledge-base` | 侧边栏一级目录 + 项目子知识库；点击一级目录进入 Pi 初始化页，点击子项进入单库详情页（概览 / 内容分块 / Wiki 页面 / 图片与描述 / 知识图谱） |
+| 知识库管理 | `/knowledge-base` | 侧边栏一级目录 + 项目子知识库；点击一级目录进入知识库首页对话，点击子项进入单库详情页（概览 / 内容分块 / Wiki 页面 / 图片与描述 / 知识图谱） |
 | 使用说明 | `/help` | 文档站式三栏：页面导航 + 正文 + 本页目录（滚动高亮）、文档反馈、上下篇 |
 | 系统设置 | `/settings` | 模型服务 / MCP / 文档解析 / 知识库 / 技能与任务流 / 用例 Flow 等全局设置 |
 
@@ -97,11 +138,10 @@ npm run dev               # http://localhost:3000
 
 ## 知识库与 RAG（本地实现）
 
-知识库采用「一级目录 + 项目子知识库 + 单库详情页」结构：侧边栏「知识库」是一级目录，下挂具体项目知识库；点击一级目录进入 Pi 初始化页，点击子项进入详情页。详情页按「概览 / 内容分块 / Wiki 页面 / 图片与描述 / 知识图谱」组织，编辑抽屉只保留基本信息、路径、内容导入与目录同步。「本地 wiki」支持一套完整的本地检索增强，不新增服务或图数据库：
+知识库采用「一级目录 + 项目子知识库 + 单库详情页」结构：侧边栏「知识库」是一级目录，下挂具体项目知识库；点击一级目录进入知识库首页对话，点击子项进入详情页。详情页按「概览 / 内容分块 / Wiki 页面 / 图片与描述 / 知识图谱」组织，编辑抽屉只保留基本信息、路径、内容导入与目录同步。「本地 wiki」支持一套完整的本地检索增强，不新增服务或图数据库：
 
 - **知识库问答（ai-knowledge-base）**：单库「本地 wiki」的问答 / 检索 / 新增 / 更新由 `.pi/skills/ai-knowledge-base` 主脑技能驱动。服务端为每次会话构建受沙箱约束的 `kb_*` 工具（列目录、读文件、检索、提案写入），技能先定位库并读取根目录 `CLAUDE.md`（或 `AGENTS.md`）与 `README.md`，再按库内规则检索或写作；所有写入只生成待确认提案，用户在 `/knowledge-base/chat` 确认后才落盘，并自动触发目录同步，因此 Wiki 页面、分块、图片与图谱等现有展示不变。`Raw/` 为只读素材，规则/索引文件不参与页面同步。全部知识库与在线库仍保留旧的静态上下文通道。
 
-- **Pi 初始化**：在 `/knowledge-base` 初始创建页描述项目、目录或接口地址，`/api/kb-init` 会调用 Pi 原生 Skill `kb-init`（`.pi/skills/kb-init/SKILL.md`）生成名称、类型、路径与初始化建议并创建知识库；未配置模型或调用失败时回退本地规则，保证创建流程不中断。
 - **目录同步**：扫描 Markdown / TXT / PDF / Word 等文档与图片；图片复制到 `data/uploads/kb/<kbId>/` 并重写为 `/api/files/...`；`[[Page]]`、`[[Page|别名]]` 与相对 Markdown 链接写入 `wiki_links`；文件内容哈希未变时跳过，文件删除后清理分块 / 页面 / 链接。
 - **Wiki 页面模型（对齐 WeKnora）**：`wiki_pages` 保存当前版本的完整 Markdown（content）、一行摘要（summary）、slug、aliases、source_refs/chunk_refs、in_links/out_links 与 version；`wiki_folders` 保存目录树（邻接表 + 物化 path），`wiki_page_revisions` 保存被替换的历史版本（内容变化才 bump version），`wiki_page_issues` 预留问题表。详情页默认进入「Wiki 工作台」：左侧页面树（目录 + 筛选），右侧浏览正文、出入链与历史版本；支持**新建 / 编辑 / 删除页面**、**导入 Markdown 文件**与**上传图片插入正文**（图片落盘 `/api/files` 并在正文直接显示）。人工维护的页面（edit_source=user）不会被目录同步清理。
 - **图片描述**：在详情页「图片与描述」页签点击「生成图片描述」，分批调用当前激活模型的视觉能力，生成独立的 `image_caption` 分块；模型不支持图片或调用失败时回退到 alt / 文件名。描述参与文本向量检索，命中时返回原图 URL。
@@ -114,7 +154,7 @@ npm run dev               # http://localhost:3000
 
 ```
 Next.js(App Router)
- ├─ app/*            页面与 API 路由（/api/chat、/api/kb-chat、/api/kb-init 为 SSE 流）
+ ├─ app/*            页面与 API 路由（/api/chat、/api/kb-chat 为 SSE 流）
  ├─ components/*     布局、UI、图表、各页面客户端组件
  ├─ actions/*        Server Actions（CRUD）
  ├─ lib/db/*         node:sqlite 连接与 Schema（PRD §4.1）

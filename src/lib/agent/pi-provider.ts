@@ -86,12 +86,21 @@ export async function listPiSkills(): Promise<string[]> {
   return skills.map((s) => s.name);
 }
 
-async function withSession<T>(fn: (session: AgentSession) => Promise<T>): Promise<T> {
+/** 阶段会话的工具配置：仅生成阶段用到（受限知识库检索），其余阶段不传即保持原有工具集。 */
+export interface PiSessionTools {
+  customTools?: ToolDefinition[];
+  /** allowlist：只启用这些工具（传了就等价于关闭其余工具）。 */
+  tools?: string[];
+}
+
+async function withSession<T>(fn: (session: AgentSession) => Promise<T>, toolsConfig?: PiSessionTools): Promise<T> {
   const loader = await createLoader();
   const { session } = await createAgentSession({
     cwd: process.cwd(),
     resourceLoader: loader,
     sessionManager: SessionManager.inMemory(),
+    ...(toolsConfig?.customTools?.length ? { customTools: toolsConfig.customTools } : {}),
+    ...(toolsConfig?.tools?.length ? { tools: toolsConfig.tools } : {}),
   });
   // 触发 session_start：MCP 服务器在这一步连接（连接失败不阻塞主流程）。
   await session.bindExtensions({}).catch((err) => {
@@ -107,12 +116,14 @@ async function withSession<T>(fn: (session: AgentSession) => Promise<T>): Promis
 /**
  * 通过 Pi Agent 执行一次编排：以 `/skill:<name>` 原生调用技能，并附加上下文。
  * onDelta / onThinking 分别把正文与思考（thinking_delta）增量透传给 SSE 流。
+ * toolsConfig 仅生成阶段使用（注入受限的 kb_search）；不传时行为与以往一致。
  */
 export async function runPiSkill(
   skillName: string,
   contextText: string,
   onDelta?: (delta: string) => void,
   onThinking?: (delta: string) => void,
+  toolsConfig?: PiSessionTools,
 ): Promise<{ text: string; model: string | null }> {
   return withSession(async (session) => {
     const unsubscribe = session.subscribe((event) => {
@@ -131,7 +142,7 @@ export async function runPiSkill(
     } finally {
       unsubscribe();
     }
-  });
+  }, toolsConfig);
 }
 
 /** 供「系统设置」展示的运行时状态。 */

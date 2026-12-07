@@ -5,6 +5,7 @@ import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { ART_PANEL_CLOSE_EVENT, ART_PANEL_OPEN_EVENT, consumeCollapseSidebarOnEnter } from "@/lib/ui-signals";
 import { startTransition, useCallback, useEffect, useLayoutEffect, useOptimistic, useRef, useState } from "react";
 import NavIcon, { type NavIconName } from "./NavIcon";
+import AboutModalContent from "./AboutModalContent";
 import OverflowMarquee from "./OverflowMarquee";
 import ContextMenu from "./ContextMenu";
 import Modal from "@/components/ui/Modal";
@@ -25,9 +26,6 @@ const NAV: Array<{ href: string; label: string; icon: NavIconName }> = [
   { href: "/knowledge-base", label: "知识库", icon: "knowledge" },
   { href: "/help", label: "使用说明", icon: "help" },
 ];
-
-/** 「关于我们」弹窗里的工作流阶段（与 /production 的七个阶段一致）。 */
-const ABOUT_STEPS = ["需求解析", "需求澄清", "需求拆解", "知识库检索增强", "测试点提取", "测试用例", "用例评审"];
 
 const DEFAULT_W = 208;
 const MIN_W = 150;
@@ -501,12 +499,12 @@ export default function Sidebar() {
     if (!target) return;
     setBusy(true);
     try {
-      await deleteKnowledgeBaseAction(target.id);
+      const { storageRemoved } = await deleteKnowledgeBaseAction(target.id);
       setKbDeleteTarget(null);
       await loadKnowledgeBases();
       window.dispatchEvent(new Event("tcs:kb-changed"));
       if (viewingKnowledgeBase(target.id)) router.push("/knowledge-base");
-      toast("知识库已移除", "success");
+      toast(storageRemoved ? "知识库及本地文件已移除" : "知识库已移除", "success");
     } catch (err) {
       toast((err as Error).message || "移除失败", "error");
     } finally {
@@ -585,7 +583,6 @@ export default function Sidebar() {
                         aria-label="新建知识库"
                         onClick={() => {
                           setKnowledgeOpen(true);
-                          // 到知识库首页的初始对话页；创建知识库走 ?init=1（另行入口）
                           router.push("/knowledge-base");
                         }}
                       >
@@ -951,7 +948,7 @@ export default function Sidebar() {
         }
       >
         <div className="popconfirm-msg">
-          移除后，知识库「{kbDeleteTarget?.name}」的分块、Wiki 页面、图片描述与知识图谱数据将被删除，且不可恢复。绑定的本地目录与源文件不受影响，确认移除吗？
+          移除「{kbDeleteTarget?.name}」后，分块、Wiki 页面、图片描述与知识图谱数据将被删除，且不可恢复。
         </div>
       </Modal>
 
@@ -1002,11 +999,12 @@ export default function Sidebar() {
         </div>
       </Modal>
 
+      {/* 宽度 1000：让「关于我们」概述的第二句一行放下，再窄这句会折行 */}
       <Modal
         open={aboutOpen}
         title="关于我们"
         onClose={() => setAboutOpen(false)}
-        width={720}
+        width={1000}
         className="about-modal"
         footer={
           <>
@@ -1015,59 +1013,7 @@ export default function Sidebar() {
           </>
         }
       >
-        <div className="about-hero">
-          <img src="/logo.webp" alt="" className="about-hero-logo" />
-          <div className="about-hero-text">
-            <div className="about-hero-title">Pi Test Tools</div>
-            <div className="about-hero-sub">测试用例智能生产平台 · v0.1 本地工作区</div>
-          </div>
-        </div>
-
-        <p className="about-lead">
-          面向测试工程师的用例智能生产平台，基于 Pi Coding Agent SDK 二次开发。把「需求分析 → 测试用例」的过程标准化、自动化：
-          解析、澄清、拆解、知识库增强、测试点提取、用例生成与评审串成一条可干预、可追溯的流水线，单份需求的用例编写从数天缩短到数十分钟。
-        </p>
-
-        <div className="about-grid">
-          <div className="about-card">
-            <b>对话式工作流</b>
-            <span>七个阶段串行推进，每个阶段的产出都可编辑、锁定、重跑，也可随时插入人工补充说明。</span>
-          </div>
-          <div className="about-card">
-            <b>知识库增强</b>
-            <span>目录同步 + 向量、关键词、Wiki 链接与图谱混合检索，把历史用例与真实操作路径带回用例。</span>
-          </div>
-          <div className="about-card">
-            <b>用例资产</b>
-            <span>筛选、编辑、重新生产与字段级导出（Excel / CSV），已确认用例自动回流知识库。</span>
-          </div>
-          <div className="about-card">
-            <b>文档解析</b>
-            <span>MarkItDown / MinerU / 内置解析三级通道，保留标题、表格与图片，失败自动回退。</span>
-          </div>
-        </div>
-
-        <div className="about-flow">
-          <div className="about-flow-label">工作流</div>
-          <div className="about-flow-steps">
-            {ABOUT_STEPS.map((step, i) => (
-              <span key={step} className="about-flow-item">
-                <span className="about-step">{step}</span>
-                {i < ABOUT_STEPS.length - 1 && <span className="about-arrow" aria-hidden="true"><NavIcon name="arrow-right" size={12} /></span>}
-              </span>
-            ))}
-          </div>
-        </div>
-
-        <div className="about-tags">
-          {["Next.js", "React", "TypeScript", "SQLite", "Pi Coding Agent SDK"].map((t) => (
-            <span key={t} className="about-tag">{t}</span>
-          ))}
-        </div>
-
-        <p className="about-note">
-          数据全部保存在本机 data/ 目录；模型经 OpenAI 兼容接口调用，未配置模型时使用内置本地规则引擎。使用说明见「使用说明」页。
-        </p>
+        <AboutModalContent />
       </Modal>
     </aside>
   );

@@ -712,7 +712,19 @@ export default function ConversationView({ conversationId, intro }: { conversati
               }
               if (!data) continue;
               // 单帧解析失败只跳过该帧，不把整个阶段误判为生成失败（丢弃已流出的内容）
-              let payload: { text?: string; message?: string; via?: string; usedLlm?: boolean; attempt?: number; maxAttempts?: number };
+              let payload: {
+                text?: string;
+                message?: string;
+                via?: string;
+                usedLlm?: boolean;
+                attempt?: number;
+                maxAttempts?: number;
+                reason?: string;
+                discarded?: boolean;
+                discardedChars?: number;
+                requestId?: string;
+                recoveredFromRequestId?: string;
+              };
               try {
                 payload = JSON.parse(data) as typeof payload;
               } catch {
@@ -724,14 +736,24 @@ export default function ConversationView({ conversationId, intro }: { conversati
                 setThinkingText((prev) => prev + (payload.text ?? ""));
               }
               else if (event === "calling") {
-                // 心跳：模型调用已发起。若正处于重试等待态则**不覆盖**（请求发出不代表恢复，
-                // 立即改写会让「模型重试 x/y」闪退；等首个内容到达时由 thinking/delta 清除）
-                setRetryNote((prev) => (prev.startsWith("模型重试") ? prev : "正在调用模型…"));
+                // 心跳：模型调用已发起。若正处于重连等待态则**不覆盖**（请求发出不代表恢复，
+                // 立即改写会让「重新连接中 x/y」闪退；等首个内容到达时由 thinking/delta 清除）
+                setRetryNote((prev) => (prev.startsWith("重新连接中") ? prev : "正在调用模型…"));
+              }
+              else if (event === "reset") {
+                // 对齐 ZCode TailDiscarded：已输出的半截内容作废，清空后由重试整段重新推送，
+                // 避免失败轮的思考/正文与重试内容拼成一段。
+                setStreamText("");
+                setThinkingText("");
+                setThinkingEnded(false);
+                setRetryNote(payload.message ?? "连接中断，正在重新连接");
               }
               else if (event === "retry") {
-                const p2 = payload as { attempt?: number; maxAttempts?: number; reason?: string };
+                const p2 = payload;
                 const reason = p2.reason ? ` · ${p2.reason}` : "";
-                setRetryNote(`模型重试 ${p2.attempt ?? 1}/${p2.maxAttempts ?? 2}${reason}`);
+                // 展示口径为「重试次数」：maxAttempts 含首次，需减 1（对齐 ZCode 不把 10 次写成 1/11）。
+                const maxRetries = Math.max((p2.maxAttempts ?? 1) - 1, p2.attempt ?? 1);
+                setRetryNote(`重新连接中 ${p2.attempt ?? 1}/${maxRetries}${reason}`);
               }
               else if (event === "delta") {
                 // 首个正文增量即思考结束：定格耗时、收起思考条，卡片开始流式生成。

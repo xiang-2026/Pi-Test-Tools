@@ -11,6 +11,8 @@ export interface SseHandlers {
   onProposal?: (data: SseProposal) => void;
   /** 完全访问模式下本轮已直接写入并同步的文件。 */
   onApplied?: (data: SseApplied) => void;
+  /** 长流程的阶段性进度（知识库初始化等）。 */
+  onProgress?: (data: SseProgress) => void;
   onDone?: (data: unknown) => void;
   onError?: (message: string) => void;
 }
@@ -21,6 +23,14 @@ export interface SseApplied {
   record: string;
   synced: boolean;
   error?: string | null;
+}
+
+export interface SseProgress {
+  phase: string;
+  label: string;
+  done?: number;
+  total?: number;
+  detail?: string;
 }
 
 export interface SseToolEvent {
@@ -84,6 +94,7 @@ export async function streamSse(url: string, body: unknown, handlers: SseHandler
       else if (event === "tool") handlers.onTool?.(payload as SseToolEvent);
       else if (event === "proposal") handlers.onProposal?.(payload as SseProposal);
       else if (event === "applied") handlers.onApplied?.(payload as SseApplied);
+      else if (event === "progress") handlers.onProgress?.(payload as SseProgress);
       else if (event === "done") handlers.onDone?.(payload);
       else if (event === "error") handlers.onError?.((payload as { message?: string }).message ?? "未知错误");
     }

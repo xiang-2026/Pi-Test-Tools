@@ -18,6 +18,9 @@ import {
 } from "@/lib/kb/chat-store";
 import { archiveChatAttachment, resolveKbVault, searchVault, vaultRulesSnapshot, type KbVault } from "@/lib/kb/vault";
 import type { AppliedProposal } from "@/lib/kb/proposals";
+import { parseRawFileToWiki } from "@/lib/kb/source-parse";
+import { ensureKbScaffold } from "@/lib/kb/scaffold";
+import { listWikiPages } from "@/lib/knowledge-wiki";
 import { syncKnowledgeBaseFromPath } from "@/lib/knowledge-sync";
 import { normalizePermission } from "@/lib/permission-mode";
 
@@ -262,26 +265,45 @@ export async function POST(req: NextRequest) {
           if (attachments.length) {
             const notes: string[] = [];
             const inlineBlocks: string[] = [];
+            const archived: string[] = [];
             for (const att of attachments) {
               const archivedPath = archiveChatAttachment(vault, att.name, att.content);
               if (!archivedPath) continue;
+              archived.push(archivedPath);
               if (att.content.length > INLINE_ATTACH_LIMIT) {
                 notes.push(
-                  `- 附件「${att.name}」全文约 ${att.content.length} 字符，已存入知识库 \`${archivedPath}\`，请先用 kb_read 分段读取原文与配图后再处理，禁止凭空假设内容。`,
+                  `- 附件「${att.name}」全文约 ${att.content.length} 字符，已归档到 Raw \`${archivedPath}\`，请先用 kb_read 分段读取原文与配图后再处理，禁止凭空假设内容。`,
                 );
               } else {
                 inlineBlocks.push(`## 上传文件：${att.name}\n\n${att.content}`);
-                notes.push(`- 附件「${att.name}」已存入知识库 \`${archivedPath}\`，后续轮次可随时 kb_read 获取原文与配图。`);
+                notes.push(`- 附件「${att.name}」已归档到 Raw \`${archivedPath}\`，后续轮次可随时 kb_read 获取原文与配图。`);
               }
             }
             if (notes.length) {
+              notes.push(
+                "- 平台会在后台自动归档并生成/更新对应 Wiki 模块页，无需再为同一份内容提交写入提案；如需补充，请基于已生成的页面做增量更新。",
+              );
               const marker = message.indexOf("## 上传文件：");
               const questionOnly = (marker >= 0 ? message.slice(0, marker).trim() : message) || `请处理上传的 ${attachments.length} 个附件。`;
               finalMessage = [questionOnly, ...inlineBlocks, `（平台归档：\n${notes.join("\n")}）`].filter(Boolean).join("\n\n");
-              // 后台同步：归档页与图片索引入库，不阻塞本轮对话（失败记录日志，不再静默吞掉）。
-              void syncKnowledgeBaseFromPath(kbId).catch((err) => {
-                console.warn("[kb-sync] 附件归档后台同步失败:", (err as Error).message);
-              });
+              // 后台链路：Raw 只进不出、不参与同步，因此先生成 Wiki 模块页，再同步索引并刷新 README。
+              // 不阻塞本轮对话；失败记录日志，原文仍可从 Raw 用 kb_read 读取。
+              void (async () => {
+                for (const rel of archived) {
+                  try {
+                    await parseRawFileToWiki(vault, rel);
+                  } catch (err) {
+                    console.warn(`[kb-digest] 归档文件生成模块页失败 ${rel}:`, (err as Error).message);
+                  }
+                }
+                try {
+                  await syncKnowledgeBaseFromPath(kbId);
+                  const refreshed = resolveKbVault(kbId);
+                  if (refreshed) ensureKbScaffold(refreshed, listWikiPages(kbId));
+                } catch (err) {
+                  console.warn("[kb-sync] 附件归档后同步失败:", (err as Error).message);
+                }
+              })();
             }
           }
           appendKbChatMessage(kbId, conversationId, "user", finalMessage);
@@ -321,7 +343,12 @@ export async function POST(req: NextRequest) {
             appendKbChatMessage(kbId, conversationId, "assistant", record);
             send("applied", { applied: appliedWrites, record, synced: !syncError, error: syncError });
           };
+          // 执行期心跳：模型推理与多轮工具调用可能长时间没有正文增量，前端看门狗会把「仍在执行」
+          // 误判为连接挂死并 abort，导致本轮被丢弃、历史里只剩一条没有回复的用户消息。
+          // 每 10s 推送一次 calling，前端据此刷新活跃时间；真正挂死由 runKbAgent 的总超时收尾。
+          let heartbeatId: ReturnType<typeof setInterval> | undefined;
           try {
+            heartbeatId = setInterval(() => send("calling", { ts: Date.now(), mode: "skill" }), 10_000);
             const result = await runKbAgent({
               vault,
               conversationId,
@@ -411,6 +438,8 @@ export async function POST(req: NextRequest) {
               appendKbChatMessage(kbId, conversationId, "system", `技能执行中断：${detail}`);
               send("error", { message: detail });
             }
+          } finally {
+            if (heartbeatId) clearInterval(heartbeatId);
           }
           return;
         }
@@ -480,13 +509,14 @@ export async function POST(req: NextRequest) {
 }
 
 function buildLegacyPrompt(
-  kb: { name: string; project_name: string | null } | undefined,
+  kb: { name: string; project_name: string | null; is_global?: boolean } | undefined,
   context: string,
   message: string,
 ): string {
   return [
     `知识库：${kb?.name ?? "知识库"}`,
-    `关联项目：${kb?.project_name ?? "全局知识"}`,
+    `关联项目：${kb?.project_name ?? (kb?.is_global ? "全局知识" : "未关联项目")}`,
+    `全局模式：${kb?.is_global ? "已开启" : "未开启"}`,
     "",
     "知识库内容：",
     context || "(知识库为空)",

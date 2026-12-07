@@ -112,10 +112,10 @@ export function seedDatabase(db: DatabaseSync): void {
   });
 
   const insKb = db.prepare(
-    "INSERT INTO knowledge_bases (id, project_id, name, description, category, path, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    "INSERT INTO knowledge_bases (id, project_id, name, description, category, path, is_global, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
   );
-  insKb.run("zsk_100001", "prj_login", "登录项目知识库", "包含历史用例与登录业务规则", "local-wiki", "docs/login-wiki/", ts(5), ts(2));
-  insKb.run("zsk_100002", "prj_shop", "订单在线知识库", "对接 Swagger 接口文档", "online", "https://api.internal/spec/v1", ts(6), ts(3));
+  insKb.run("zsk_100001", "prj_login", "登录项目知识库", "包含历史用例与登录业务规则", "local-wiki", "docs/login-wiki/", 0, ts(5), ts(2));
+  insKb.run("zsk_100002", "prj_shop", "订单在线知识库", "对接 Swagger 接口文档", "online", "https://api.internal/spec/v1", 0, ts(6), ts(3));
 
   const insLog = db.prepare(
     "INSERT INTO activity_logs (id, project_id, action, detail, created_at) VALUES (?, ?, ?, ?, ?)",

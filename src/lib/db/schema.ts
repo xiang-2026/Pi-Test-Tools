@@ -58,6 +58,8 @@ CREATE TABLE IF NOT EXISTS knowledge_bases (
   description TEXT,
   category TEXT DEFAULT 'local-wiki',
   path TEXT,
+  source_path TEXT,
+  is_global INTEGER NOT NULL DEFAULT 1,
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
   FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE SET NULL
@@ -417,6 +419,17 @@ export function migrationsSql(hasColumn: (table: string, column: string) => bool
   }
   if (!hasColumn("conversations", "status")) {
     stmts.push("ALTER TABLE conversations ADD COLUMN status TEXT DEFAULT 'active'");
+  }
+  // 知识库来源目录：选择本地目录后内容是复制进项目存储区的，原目录仅用于「再次选择时去重」。
+  if (!hasColumn("knowledge_bases", "source_path")) {
+    stmts.push("ALTER TABLE knowledge_bases ADD COLUMN source_path TEXT");
+  }
+  // 全局模式：与「关联项目」解耦的独立开关。历史数据按原口径回填（未关联项目即全局）。
+  if (!hasColumn("knowledge_bases", "is_global")) {
+    stmts.push("ALTER TABLE knowledge_bases ADD COLUMN is_global INTEGER NOT NULL DEFAULT 1");
+    stmts.push(
+      "UPDATE knowledge_bases SET is_global = CASE WHEN project_id IS NULL OR project_id = '' THEN 1 ELSE 0 END",
+    );
   }
 
   // WeKnora 风格 wiki 页面字段：旧库只补列，内容/slug/目录由 ensureWikiBackfill 回填。

@@ -12,7 +12,7 @@ import {
   projectDocContent,
   upsertSnapshot,
 } from "./queries";
-import { buildClarifyRecap, buildStageThinking, dedupeClarifications, renderStageMarkdown, runStage, type StageContext, type StageRunConfig } from "./agent/orchestrator";
+import { buildClarifyRecap, buildStageThinking, dedupeClarifications, renderStageMarkdown, runStage, type LlmRetryInfo, type StageContext, type StageRunConfig } from "./agent/orchestrator";
 import { selectRelatedCases, type CaseRevisionContext, type CaseRevisionLog } from "./case-revision";
 import { buildRagQuery } from "./agent/query-builder";
 import { listClarifyAnswers, listKnowledgeBasesForProject, searchKnowledge, searchKnowledgeByFeatures } from "./knowledge";
@@ -160,6 +160,20 @@ async function contextFromSnapshots(
           image_findings: (ragData.image_findings as string[] | undefined) ?? [],
         }
       : undefined,
+    // 可引用来源全集：用未截断的命中列表，避免「功能点里内联了知识、但来源不在前 8 条」时被门禁误判为编造。
+    // 未关联项目时保持 undefined（无可核对集合），空数组表示确实检索过但零命中。
+    knowledgeSourceIndex: projectId
+      ? [
+          ...new Set(
+            [
+              ...knowledge.map((k) => k.source),
+              ...((ragData?.retrieved_knowledge as RetrievedKnowledge[] | undefined) ?? []).map((k) => k.source),
+            ]
+              .map((s) => String(s ?? "").trim())
+              .filter(Boolean),
+          ),
+        ]
+      : undefined,
     // 上一版评审结论（重跑时存在）：压缩注入，模型把注意力花在新缺口上，不重复报告旧问题。
     previousReview: stage === "testcase-review"
       ? summarizePreviousReview(dataOf("testcase-review") as ReviewReport | undefined)
@@ -196,8 +210,10 @@ export async function executeStage(
   userInput?: string,
   onDelta?: (text: string) => void,
   onThinking?: (text: string) => void,
-  onRetry?: (attempt: number, maxAttempts: number, kind?: string) => void,
+  onRetry?: (attempt: number, maxAttempts: number, kind?: string, info?: LlmRetryInfo) => void,
   onCallStart?: () => void,
+  /** 已流出内容后中断：本轮半截输出作废，调用方需清空已渲染内容（对齐 ZCode TailDiscarded）。 */
+  onDiscard?: (info: { attempt: number; kind?: string; discardedChars: number }) => void,
 ): Promise<StageRunOutcome> {
   const conversation = getConversation(conversationId);
   if (!conversation) throw new Error("对话不存在");
@@ -247,7 +263,7 @@ export async function executeStage(
     // 透传 thinking/retry/心跳钩子（不透传 onDelta——解析 JSON 不应混入澄清卡片的正文流），
     // 避免隐藏前置耗时长时外层调用长时间零反馈（实测曾静默 255 秒）。
     if (stage === "prd-clarify" && !getSnapshots(conversationId).some((s) => s.stage === "prd-analysis")) {
-      await executeStage(conversationId, "prd-analysis", userInput, undefined, onThinking, onRetry, onCallStart);
+      await executeStage(conversationId, "prd-analysis", userInput, undefined, onThinking, onRetry, onCallStart, onDiscard);
     }
 
     const ctx = await contextFromSnapshots(conversationId, requirementText, userInput, stage);
@@ -269,7 +285,7 @@ export async function executeStage(
             onThinking(text);
           }
         : undefined;
-    const result = await runStage(stage, ctx, { onDelta, onThinking: thinkingHook, onRetry, onCallStart });
+    const result = await runStage(stage, ctx, { onDelta, onThinking: thinkingHook, onRetry, onCallStart, onDiscard });
     let thinking = reasoning.trim();
     if (!thinking) {
       thinking = fallbackThinking;

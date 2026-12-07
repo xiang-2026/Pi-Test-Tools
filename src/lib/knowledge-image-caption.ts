@@ -95,7 +95,12 @@ async function captionOne(
  * 分批生成图片描述：每次处理 offset 起的 limit 张图片，写入 caption 并重建对应的 image_caption 分块。
  * 前端循环调用直到 finished；模型不支持视觉时本批剩余图片直接使用替代文本，避免反复失败。
  */
-export async function captionImagesBatch(kbId: string, offset: number, limit = 3): Promise<ImageCaptionBatchResult> {
+export async function captionImagesBatch(
+  kbId: string,
+  offset: number,
+  limit = 3,
+  options: { force?: boolean } = {},
+): Promise<ImageCaptionBatchResult> {
   const total = imageCount(kbId);
   const cfg = getLlmConfig();
   if (!cfg.configured) {
@@ -125,6 +130,7 @@ export async function captionImagesBatch(kbId: string, offset: number, limit = 3
 
   for (const image of images) {
     if (
+      !options.force &&
       image.caption &&
       image.caption_version === IMAGE_CAPTION_VERSION &&
       (image.caption_model === expectedVisionModel || image.caption_model === expectedFallbackModel)
@@ -218,8 +224,8 @@ function hasPendingCaptions(kbId: string): boolean {
   );
 }
 
-/** 后台跑完全部批次；不 await、不阻塞调用方请求。 */
-function runCaptionBuildDetached(kbId: string): void {
+/** 后台跑完全部批次；不 await、不阻塞调用方请求。force=true 时忽略既有描述重新生成。 */
+function runCaptionBuildDetached(kbId: string, force = false): void {
   const st = captionBuildState(kbId);
   if (runningCaptionBuilds.has(kbId)) {
     st.skipped = "已有后台描述任务进行中，本次触发跳过";
@@ -241,7 +247,7 @@ function runCaptionBuildDetached(kbId: string): void {
     try {
       let offset = 0;
       for (let guard = 0; guard < 2000; guard++) {
-        const r = await captionImagesBatch(kbId, offset, 3);
+        const r = await captionImagesBatch(kbId, offset, 3, { force });
         st.done = r.done;
         st.total = r.total;
         if (!r.configured || r.finished || r.done <= offset) break;
@@ -258,10 +264,10 @@ function runCaptionBuildDetached(kbId: string): void {
 }
 
 /** 目录同步收尾挂钩：存在待描述图片时触发后台生成，立即返回不等待。
- *  force=true（手动同步）跳过待描述判断无条件挂号：已描述图片秒级跳过（缓存命中）。 */
+ *  force=true 无条件挂号且**忽略既有描述重新生成**（「强制重建」用）。 */
 export function scheduleAutoCaption(kbId: string, options: { force?: boolean } = {}): { started: boolean; skipped: string | null } {
   if (!options.force && !hasPendingCaptions(kbId)) return { started: false, skipped: null };
-  runCaptionBuildDetached(kbId);
+  runCaptionBuildDetached(kbId, !!options.force);
   const st = captionBuildState(kbId);
   return { started: st.running, skipped: st.running ? null : st.skipped };
 }

@@ -217,6 +217,12 @@ export interface TestCase {
   postconditions: string[];
   status: CaseStatus;
   version: number;
+  /**
+   * 该用例依据的知识库来源（原样引用 RetrievedKnowledge.source，如 `history_case#PRD_002_121`）。
+   * 可选字段：旧快照与手工创建的用例没有此项。质量门禁会校验引用的来源确实来自本次检索集合，
+   * 用来区分「真的用了知识」与「模型编了个出处」。
+   */
+  source_knowledge?: string[];
 }
 
 /** 知识库检索命中的图片（来源为 wiki 页面引用的图片或独立图片文件）。 */
@@ -328,7 +334,12 @@ export interface KnowledgeBase {
   name: string;
   description: string | null;
   category: KnowledgeCategory;
+  /** 绑定目录：项目内相对路径（如 data/wiki/<目录名>）优先，历史数据可能是绝对路径。 */
   path: string;
+  /** 内容来源目录（选择本地目录时的原始路径）；空表示由系统创建或历史数据。 */
+  source_path?: string | null;
+  /** 全局模式：开启后所有项目生成用例时均可检索；与关联项目解耦。 */
+  is_global: boolean;
   chunk_count: number;
   created_at: string;
   updated_at: string;

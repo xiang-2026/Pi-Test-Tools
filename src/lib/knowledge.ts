@@ -241,8 +241,17 @@ export interface MarkdownSectionChunk {
  * 按标题层级切分 Markdown，并保留每个小节的图片/链接引用（在清洗前抽取）。
  * 标题下的短段落合并进同一分块（≤ maxLen），超长段落按长度硬切；
  * 同一小节被切成多块时，图片/链接元数据会附加到该小节的每个分块上。
+ *
+ * 重叠（2026-11 新增）：按行累积溢出时，把上一块尾部约 overlap 字带入下一块，
+ * 避免「一条规则横跨两块」时任何一块单独看都不完整（检索只命中其中一块就丢规则）。
+ * 三条边界：跨标题不重叠（会把上一节尾巴塞进下一节，语义串味）；长行硬切不重叠
+ * （表格/代码重复会更差）；末尾块不重叠。
  */
-export function splitMarkdownSections(text: string, maxLen = 400): MarkdownSectionChunk[] {
+export function splitMarkdownSections(
+  text: string,
+  maxLen = 400,
+  overlap = Math.round(maxLen * 0.15),
+): MarkdownSectionChunk[] {
   // frontmatter 只用于页面标题/元数据，不作为检索正文。
   const withoutFrontmatter = text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "");
   const clean = withoutFrontmatter.replace(/\r\n/g, "\n");
@@ -250,8 +259,19 @@ export function splitMarkdownSections(text: string, maxLen = 400): MarkdownSecti
   let headingPath: string[] = [];
   let sectionRaw: string[] = [];
   let buf = "";
+  // 上一块因容量溢出而保留的尾部，作为下一块的前缀（写入后立即清空）。
+  let carry = "";
+  const overlapSize = Math.max(0, Math.min(Math.round(overlap), Math.floor(maxLen / 2)));
 
-  const flush = () => {
+  /** 取尾部重叠片段：优先从标点/换行后断开，避免把半句话带进下一块。 */
+  const tailOf = (value: string): string => {
+    if (overlapSize <= 0 || value.length <= overlapSize) return "";
+    const slice = value.slice(-overlapSize);
+    const breakAt = slice.search(/[。；;！？!?\n]/);
+    return (breakAt >= 0 && breakAt < slice.length - 1 ? slice.slice(breakAt + 1) : slice).trim();
+  };
+
+  const flush = (carryTail: boolean) => {
     if (buf.trim()) {
       const raw = sectionRaw.join("\n");
       chunks.push({
@@ -260,6 +280,9 @@ export function splitMarkdownSections(text: string, maxLen = 400): MarkdownSecti
         images: extractImageRefs(raw),
         links: extractLinkRefs(raw),
       });
+      carry = carryTail ? tailOf(buf) : "";
+    } else {
+      carry = "";
     }
     buf = "";
   };
@@ -268,7 +291,7 @@ export function splitMarkdownSections(text: string, maxLen = 400): MarkdownSecti
     const line = rawLine.trim();
     if (!line) continue;
     if (/^#{1,6}\s/.test(line)) {
-      flush();
+      flush(false);
       const level = (line.match(/^#+/) ?? ["#"])[0].length;
       const title = line.replace(/^#+\s*/, "").trim();
       if (title) {
@@ -282,19 +305,25 @@ export function splitMarkdownSections(text: string, maxLen = 400): MarkdownSecti
     const normalized = normalizeWikiMarkdown(rawLine);
     if (!normalized) continue;
     if (normalized.length > maxLen) {
-      flush();
+      // 超长单行（表格 / 代码 / 长段落）：按长度硬切，不带重叠。
+      flush(false);
       for (let i = 0; i < normalized.length; i += maxLen) {
         const piece = normalized.slice(i, i + maxLen).trim();
         if (!piece) continue;
         buf = piece;
-        flush();
+        flush(false);
       }
       continue;
     }
-    if (buf && buf.length + 2 + normalized.length > maxLen) flush();
-    buf = buf ? `${buf}\n\n${normalized}` : normalized;
+    if (buf && buf.length + 2 + normalized.length > maxLen) flush(true);
+    // 带上上一块的尾部；若带上后会明显超出上限则放弃（块长优先，避免 400 变 460）。
+    const prefix = carry && carry.length + normalized.length <= maxLen ? carry : "";
+    carry = "";
+    // prefix 只在刚 flush 后出现（此时 buf 为空），因此优先接已有 buf，其次才是重叠前缀。
+    const base = buf || prefix;
+    buf = base ? `${base}\n\n${normalized}` : normalized;
   }
-  flush();
+  flush(false);
   return chunks;
 }
 
@@ -404,15 +433,15 @@ function keywordHits(query: string, chunks: ChunkRow[], k: number): string[] {
 
 /** 一次加载项目可见分块（含所属知识库的名称与路径），供多查询复用，避免每个查询重复查库。 */
 async function loadChunks(projectId: string): Promise<ChunkRow[]> {
-  // 可见性完全跟随当前绑定：归属知识库的分块按库的 project_id 判定（库改绑后新旧项目同步生效），
-  // 未归属库的分块（如已确认用例回流）按自身 project_id 判定，project_id 为空视为全局知识。
+  // 可见性：归属知识库的分块按两条独立规则判定——关联到当前项目（项目模式），或开启了全局开关（全局模式）。
+  // 二者可共存，取并集；未归属库的分块（如已确认用例回流）按自身 project_id 判定，project_id 为空视为全局。
   return all<ChunkRow>(
     `SELECT c.id, c.content, c.source_ref, c.source_type, c.metadata_json, c.knowledge_base_id,
             b.name AS kb_name, b.path AS kb_path
      FROM knowledge_chunks c
      LEFT JOIN knowledge_bases b ON b.id = c.knowledge_base_id
      WHERE (c.knowledge_base_id IS NULL AND (c.project_id = ? OR c.project_id IS NULL))
-        OR (c.knowledge_base_id IS NOT NULL AND (b.project_id = ? OR b.project_id IS NULL))
+        OR (c.knowledge_base_id IS NOT NULL AND (b.project_id = ? OR b.is_global = 1))
      ORDER BY c.created_at DESC
      LIMIT ${MAX_CHUNKS}`,
     [projectId, projectId],
@@ -475,7 +504,7 @@ function chunkImages(chunk: ChunkRow): RetrievedImage[] {
   return images;
 }
 
-function toRetrieved(hit: { chunk: ChunkRow; relevance: number }, contentLimit: number): RetrievedKnowledge {
+function toRetrieved(hit: { chunk: ChunkRow; relevance: number }, contentLimit: number, sectionText?: string): RetrievedKnowledge {
   const { chunk, relevance } = hit;
   const kb = chunk.kb_name ? `${chunk.kb_name}${chunk.kb_path ? `（${chunk.kb_path}）` : ""}` : undefined;
   const meta = parseChunkMetadata(chunk);
@@ -484,16 +513,129 @@ function toRetrieved(hit: { chunk: ChunkRow; relevance: number }, contentLimit: 
   const headingPath = Array.isArray(meta.heading_path)
     ? meta.heading_path.filter((h): h is string => typeof h === "string" && Boolean(h))
     : undefined;
+  // 整节正文优先于单块正文：单块是 400 字切出来的，横跨两块的规则在单块里看不全。
+  const body = sectionText && sectionText.length > (chunk.content ?? "").length ? sectionText : (chunk.content ?? "");
   return {
     source: `${chunk.source_type ?? "知识"}${chunk.source_ref ? "#" + chunk.source_ref : ""}`,
     relevance,
-    content: (chunk.content ?? "").slice(0, contentLimit),
+    content: body.slice(0, contentLimit),
     ...(page ? { page } : {}),
     ...(headingPath?.length ? { heading_path: headingPath } : {}),
     ...(images.length ? { images, image_url: images[0].url } : {}),
     ...(chunk.source_type ? { kind: chunk.source_type } : {}),
     ...(kb ? { knowledge_base: kb } : {}),
   };
+}
+
+/** 命中后回填整节正文的字符上限与总预算（24 条命中也不能把下游 prompt 撑爆）。 */
+const SECTION_FILL_MAX_CHARS = 1200;
+const SECTION_FILL_BUDGET = 12000;
+
+function headingPathOf(metadataJson: string | null | undefined): string[] {
+  if (!metadataJson) return [];
+  try {
+    const meta = JSON.parse(metadataJson) as { heading_path?: unknown };
+    return Array.isArray(meta?.heading_path)
+      ? meta.heading_path.filter((h): h is string => typeof h === "string" && Boolean(h))
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function sectionKeyOf(kbId: string, sourceRef: string, headingPath: string[]): string {
+  return `${kbId}\u0000${sourceRef}\u0000${headingPath.join(">")}`;
+}
+
+/** 去掉分块正文开头的重复标题前缀（同一小节各块都带同一份 heading 路径，拼起来会重复 N 次）。 */
+function stripHeadingPrefix(content: string, headingPath: string[]): string {
+  const prefix = headingPath.join(" > ");
+  if (!prefix) return content;
+  return content.startsWith(prefix) ? content.slice(prefix.length).trim() : content;
+}
+
+/**
+ * 命中块 → 所在小节全文。
+ * 分块按 400 字切，一条规则横跨两块时，只回传命中的那块等于只给模型半条规则。
+ * 这里按 (库, 来源, 标题路径) 取同节全部分块、按 rowid 顺序拼接，只对「整节比单块更长」的命中生效；
+ * 按相关度顺序分配总预算，预算耗尽后不再回填（宁可少给背景，也不让 prompt 失控）。
+ * 无 knowledge_base_id / source_ref 的块（如已确认用例回流）不参与：它们本身就是整条内容。
+ */
+function loadSectionTexts(
+  hits: Array<{ chunk: ChunkRow; relevance: number }>,
+  maxChars: number,
+  budget: number,
+): Map<string, string> {
+  const targets = hits.filter((h) => h.chunk.knowledge_base_id && h.chunk.source_ref);
+  if (!targets.length) return new Map();
+  const kbIds = [...new Set(targets.map((h) => h.chunk.knowledge_base_id as string))];
+  const refs = [...new Set(targets.map((h) => h.chunk.source_ref as string))];
+  const rows = all<{
+    id: string;
+    content: string | null;
+    source_ref: string;
+    knowledge_base_id: string;
+    metadata_json: string | null;
+  }>(
+    `SELECT id, content, source_ref, knowledge_base_id, metadata_json FROM knowledge_chunks
+     WHERE knowledge_base_id IN (${kbIds.map(() => "?").join(",")})
+       AND source_ref IN (${refs.map(() => "?").join(",")})
+     ORDER BY rowid ASC`,
+    [...kbIds, ...refs],
+  );
+
+  const byKey = new Map<string, string[]>();
+  for (const row of rows) {
+    const heading = headingPathOf(row.metadata_json);
+    const key = sectionKeyOf(row.knowledge_base_id, row.source_ref, heading);
+    const body = stripHeadingPrefix(row.content ?? "", heading);
+    if (!body) continue;
+    const list = byKey.get(key);
+    if (list) list.push(body);
+    else byKey.set(key, [body]);
+  }
+
+  /** 拼接同节分块：分块之间带 15% 尾部重叠，直接 join 会出现重复段落，这里按最长公共前后缀剥掉。 */
+  const joinParts = (parts: string[]): string => {
+    const joined: string[] = [];
+    for (const part of parts) {
+      const prev = joined[joined.length - 1];
+      let cut = 0;
+      if (prev) {
+        const maxCheck = Math.min(part.length, 160, prev.length);
+        for (let n = maxCheck; n >= 12; n--) {
+          if (prev.slice(-n) === part.slice(0, n)) {
+            cut = n;
+            break;
+          }
+        }
+      }
+      const rest = part.slice(cut).trim();
+      if (rest) joined.push(rest);
+    }
+    return joined.join("\n\n");
+  };
+
+  const out = new Map<string, string>();
+  let used = 0;
+  for (const hit of hits) {
+    const kbId = hit.chunk.knowledge_base_id as string;
+    const ref = hit.chunk.source_ref as string;
+    if (!kbId || !ref) continue;
+    const meta = parseChunkMetadata(hit.chunk);
+    const heading = Array.isArray(meta.heading_path)
+      ? meta.heading_path.filter((h): h is string => typeof h === "string")
+      : [];
+    const parts = byKey.get(sectionKeyOf(kbId, ref, heading));
+    if (!parts || parts.length < 2) continue;
+    const text = joinParts(parts);
+    if (!text || text.length <= (hit.chunk.content ?? "").length) continue;
+    const clipped = text.slice(0, maxChars);
+    if (used + clipped.length > budget) continue;
+    used += clipped.length;
+    out.set(hit.chunk.id, clipped);
+  }
+  return out;
 }
 
 /**
@@ -534,7 +676,7 @@ function expandWikiLinks(
        FROM knowledge_chunks c
        LEFT JOIN knowledge_bases b ON b.id = c.knowledge_base_id
        WHERE c.knowledge_base_id = ? AND c.source_ref = ?
-         AND (b.project_id = ? OR b.project_id IS NULL)
+         AND (b.project_id = ? OR b.is_global = 1)
        ORDER BY c.rowid ASC LIMIT 1`,
       [kbId, target, projectId],
     );
@@ -647,10 +789,20 @@ export async function searchKnowledgeByFeatures(
     }
   }
 
+  // 整节回填只对检索阶段（contentLimit ≥ 400）启用：轻量检索（160 字）服务澄清/拆解，
+  // prompt 已很紧，放大单条正文没有收益。
+  const sectionTexts = contentLimit >= 400
+    ? loadSectionTexts(expanded, SECTION_FILL_MAX_CHARS, SECTION_FILL_BUDGET)
+    : new Map<string, string>();
+
   const base = expanded.map(({ chunk, relevance }) => {
     const featureIds = merged.get(chunk.id)?.featureIds;
     return {
-      ...toRetrieved({ chunk, relevance }, contentLimit),
+      ...toRetrieved(
+        { chunk, relevance },
+        Math.max(contentLimit, SECTION_FILL_MAX_CHARS),
+        sectionTexts.get(chunk.id),
+      ),
       ...(featureIds?.size ? { related_feature_ids: [...featureIds] } : {}),
     };
   });
@@ -682,14 +834,14 @@ export function chunkCountForBase(kbId: string): number {
   return row[0]?.c ?? 0;
 }
 
-/** 项目关联的知识库清单（含路径与分块数），供检索阶段向模型交代「依据来自哪些知识库」。 */
+/** 项目可用的知识库清单（项目关联 + 全局模式），供检索阶段向模型交代「依据来自哪些知识库」。 */
 export function listKnowledgeBasesForProject(projectId: string): Array<{ name: string; path: string; category: string; chunks: number }> {
   return all<{ name: string; path: string | null; category: string | null; chunks: number }>(
     `SELECT b.name, b.path, b.category,
             (SELECT COUNT(*) FROM knowledge_chunks c WHERE c.knowledge_base_id = b.id) AS chunks
      FROM knowledge_bases b
-     WHERE b.project_id = ? OR b.project_id IS NULL
-     ORDER BY b.project_id IS NULL, b.name`,
+     WHERE b.project_id = ? OR b.is_global = 1
+     ORDER BY b.is_global ASC, b.name`,
     [projectId],
   ).map((r) => ({ name: r.name, path: r.path ?? "", category: r.category ?? "", chunks: r.chunks }));
 }

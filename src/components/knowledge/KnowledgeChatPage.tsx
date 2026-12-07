@@ -12,12 +12,21 @@ import RadialAttachFab, { type RadialAttachAction } from "@/components/ui/Radial
 import { useToast } from "@/components/ui/Toast";
 import { useKbAttachments, type KbAttachment } from "@/components/knowledge/useKbAttachments";
 import { fetchModelsAction, setActiveModelAction, type ClientModel } from "@/actions/models";
-import { createKnowledgeBaseFromFolderAction, fetchKbSuggestionsAction, fetchKnowledgeOptionsAction, pickKnowledgeBaseFolderAction } from "@/actions/knowledge";
+import { fetchKbSuggestionsAction, fetchKnowledgeOptionsAction, pickKnowledgeBaseFolderAction, type CreateKnowledgeBaseFromFolderResult, type PickedFolderInfo } from "@/actions/knowledge";
 import type { KnowledgeOption } from "@/lib/queries";
 import { UPLOAD_ACCEPT, UPLOAD_MAX_BYTES } from "@/lib/parse/scopes";
-import { streamSse, type SseProposal } from "@/lib/sse";
+import { streamSse, type SseProgress, type SseProposal } from "@/lib/sse";
 import { KB_FINAL_MARK } from "@/lib/kb/final-mark";
 import type { KnowledgeBase } from "@/lib/types";
+
+/** 待确认创建的知识库：含「复制进项目存储区」的目标位置与规模。 */
+type PendingKbFolder = Extract<PickedFolderInfo, { kind: "new" }>;
+
+function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
 
 interface Msg {
   role: "user" | "assistant";
@@ -79,6 +88,45 @@ const SUGGESTED_QUESTIONS = [
 /** 初始化指令：交给知识库文档 Skill 在对话中生成规则与索引提案。 */
 const INIT_PROMPT = "请按初始化模板为这个知识库生成 CLAUDE.md 和 README.md 规则与索引，并给出目录结构建议。";
 
+/** 同时进行的初始化任务上限（后台创建）。 */
+const KB_INIT_MAX_TASKS = 3;
+
+/** 一个并行的知识库初始化任务：进度与「后台进行」状态各自独立。 */
+interface KbInitTask {
+  id: string;
+  name: string;
+  progress: SseProgress | null;
+  minimized: boolean;
+  status: "running" | "done" | "error";
+}
+
+/** 新建知识库（选文件夹）初始化实际调用的 Pi 技能，与后端 KB_SKILL_NAME 保持一致。 */
+const KB_BOOTSTRAP_SKILL = "ai-knowledge-base";
+
+/** 新建知识库的初始化阶段（与 /api/kb-create 的 progress.phase 一一对应）。 */
+const KB_INIT_STEPS = [
+  { phase: "copy", label: "登记源目录" },
+  { phase: "skeleton", label: "创建目录骨架" },
+  { phase: "scaffold", label: "初始化规则与索引" },
+  { phase: "parse", label: "解析原文生成 Wiki" },
+  { phase: "split", label: "拆分页面与检索块" },
+  { phase: "index", label: "刷新知识总索引" },
+  { phase: "caption", label: "生成图片描述" },
+  { phase: "graph", label: "构建知识图谱" },
+] as const;
+
+/** 初始化整体进度（0-1）：阶段进度 + 当前阶段内的 done/total，供进度条与百分比共用。 */
+function kbInitRatioOf(progress: SseProgress | null): number {
+  if (!progress) return 0;
+  if (progress.phase === "done") return 1;
+  const index = KB_INIT_STEPS.findIndex((step) => step.phase === progress.phase);
+  const fraction =
+    typeof progress.total === "number" && progress.total > 0
+      ? Math.min((progress.done ?? 0) / progress.total, 1)
+      : 0;
+  return Math.min(0.995, (Math.max(index, 0) + fraction) / KB_INIT_STEPS.length);
+}
+
 function channelLabel(via: string): string {
   if (via.startsWith("pi:")) return `Pi Agent · ${via.slice(3)}`;
   if (via.startsWith("llm:")) return `LLM · ${via.slice(4)}`;
@@ -114,6 +162,88 @@ export function thinkingTail(text: string, max = 64): string {
   const clean = text.replace(/\s+/g, " ").trim();
   if (!clean) return "";
   return clean.length > max ? `…${clean.slice(-max)}` : clean;
+}
+
+/**
+ * 思考块（对齐 ZCode Reasoning 的实现要点）：
+ * - 计时下沉到本组件：只有思考中才每秒 tick，父级消息列表不再为「第 N 秒」整页重渲染；
+ * - 思考正文自动锁定底部：流式追加时保持看到最新推理，用户上翻则不强拉；
+ * - 折叠态展示末行摘要（thinkingTail），展开后隐藏预览。
+ */
+function ThinkingBlock({
+  text,
+  live,
+  active,
+  since,
+  ended,
+  seconds,
+}: {
+  text: string;
+  live: boolean;
+  active: boolean;
+  since?: number | null;
+  ended?: number | null;
+  seconds?: number;
+}) {
+  const preRef = useRef<HTMLPreElement>(null);
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    // 只要本轮还在进行且未记录结束时间，就持续 tick：
+    // 工具调用 / 等待模型期间也连续增长，避免秒数在工具前后「跳变」。
+    if (!live || ended) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [live, ended]);
+
+  useEffect(() => {
+    if (!live) return;
+    const el = preRef.current;
+    if (!el) return;
+    // 只在原本就贴近底部时跟随，避免用户回看较早推理时被强行拉回。
+    if (el.scrollHeight - el.clientHeight - el.scrollTop <= 24) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [text, live]);
+
+  const elapsed = since
+    ? Math.max(1, Math.round(((ended ?? now) - since) / 1000))
+    : (seconds ?? 0);
+
+  return (
+    <details className={`kb-thinking${live && active ? " active" : ""}`}>
+      <summary>
+        <svg className="kb-thinking-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+          <path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z" />
+          <path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z" />
+          <path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4" />
+          <path d="M17.599 6.5a3 3 0 0 0 .399-1.375" />
+          <path d="M6.003 5.125A3 3 0 0 0 6.401 6.5" />
+          <path d="M3.477 10.896a4 4 0 0 1 .585-.396" />
+          <path d="M19.938 10.5a4 4 0 0 1 .585.396" />
+          <path d="M6 18a4 4 0 0 1-1.967-.516" />
+          <path d="M19.967 17.484A4 4 0 0 1 18 18Z" />
+        </svg>
+        {live && active ? (
+          <span className="kb-thinking-shimmer">正在思考</span>
+        ) : (
+          <span className="kb-thinking-label">
+            <span className="kb-thinking-strong">思考</span>
+            <span className="kb-thinking-sep">·</span>
+            <span>持续了 {elapsed} 秒</span>
+          </span>
+        )}
+        <span className="kb-thinking-preview">{thinkingTail(text)}</span>
+        <svg className="kb-thinking-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+          <path d="m9 18 6-6-6-6" />
+        </svg>
+      </summary>
+      <pre className="kb-thinking-pre" ref={preRef}>
+        {text}
+      </pre>
+    </details>
+  );
 }
 
 /**
@@ -163,10 +293,29 @@ export default function KnowledgeChatPage({
   const [selectedKbId, setSelectedKbId] = useState(entryOnly || kb?.id === "all" ? "" : (kb?.id ?? ""));
   const [kbMenuOpen, setKbMenuOpen] = useState(false);
   const [kbQuery, setKbQuery] = useState("");
-  // 新建知识库：吊起原生文件夹选择器（macOS Finder），选中并校验通过后弹窗确认再创建。
+  // 新建知识库：吊起原生文件夹选择器（macOS Finder），选中目录后复制进项目存储区，确认后才建库。
   const [pickingFolder, setPickingFolder] = useState(false);
-  const [confirmFolder, setConfirmFolder] = useState<{ path: string; name: string } | null>(null);
-  const [creatingKb, setCreatingKb] = useState(false);
+  const [confirmFolder, setConfirmFolder] = useState<PendingKbFolder | null>(null);
+  // 并行初始化任务：最多 KB_INIT_MAX_TASKS 个，各自独立进度与「后台进行」状态。
+  const [initTasks, setInitTasks] = useState<KbInitTask[]>([]);
+  const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
+  const initTasksRef = useRef<KbInitTask[]>([]);
+  const activeTaskIdRef = useRef<string | null>(null);
+  const activeTask = initTasks.find((task) => task.id === activeTaskId) ?? null;
+  const activeProgress = activeTask?.progress ?? null;
+  const backgroundTasks = initTasks.filter((task) => task.status === "running" && task.minimized);
+
+  const updateInitTasks = (updater: (prev: KbInitTask[]) => KbInitTask[]) => {
+    setInitTasks((prev) => {
+      const next = updater(prev);
+      initTasksRef.current = next;
+      return next;
+    });
+  };
+  const activateTask = (id: string | null) => {
+    activeTaskIdRef.current = id;
+    setActiveTaskId(id);
+  };
   const [via, setVia] = useState<string | null>(null);
   // 多附件（对齐 ZCode）：每个文件独立解析（parsing → ready/failed），全部就绪才可发送。
   const kbAttachments = useKbAttachments("kb-import", (max) => toast(`最多只能添加 ${max} 个附件`, "error"));
@@ -191,7 +340,6 @@ export default function KnowledgeChatPage({
   const thinkingDraftRef = useRef("");
   const [thinkingClock, setThinkingClock] = useState<{ since: number; ended: number | null } | null>(null);
   const thinkingSinceRef = useRef<number | null>(null);
-  const [nowMs, setNowMs] = useState(Date.now());
   // 历史会话（轻量）：顶部下拉列表，点击恢复 / 删除。
   const [historyOpen, setHistoryOpen] = useState(false);
   const [history, setHistory] = useState<KbHistoryItem[]>([]);
@@ -220,6 +368,12 @@ export default function KnowledgeChatPage({
   // 「下一次 send 调用是重试」，用于在 send 入口区分并保持额度已用状态。
   const autoRetriedRef = useRef(false);
   const retryCallRef = useRef(false);
+  // 流式增量合并：thinking / delta 事件可能每秒上百条，逐条 setState 会带来大量无意义重渲染。
+  // 这里只累积到 ref，由 60ms 定时器统一刷新；收尾（done / error / finally）强制 flush，避免丢字。
+  const pendingDeltaRef = useRef("");
+  const thinkingActiveRef = useRef(false);
+  const lastThinkingFlushRef = useRef("");
+  const streamFlushRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const selectedKbName =
     (selectedKbId && kb && selectedKbId === kb.id && kb.id !== "all" ? kb.name : undefined) ??
@@ -354,13 +508,6 @@ export default function KnowledgeChatPage({
     el.scrollTo({ top: el.scrollHeight, behavior: busy ? "auto" : "smooth" });
   }, [messages, busy, thinkingDraft]);
 
-  // 思考计时：思考进行中每秒刷新一次「思考中 Ns」。
-  useEffect(() => {
-    if (!thinkingClock || thinkingClock.ended != null || !busy) return;
-    const timer = setInterval(() => setNowMs(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [thinkingClock, busy]);
-
   // 点击菜单外部时关闭历史下拉
   useEffect(() => {
     if (!historyOpen) return;
@@ -471,6 +618,7 @@ export default function KnowledgeChatPage({
   const finalizeThinking = (): Pick<Msg, "thinking" | "thinkingSeconds"> => {
     const since = thinkingSinceRef.current;
     thinkingSinceRef.current = null;
+    thinkingActiveRef.current = false;
     setThinkingClock(null);
     setThinking(false);
     if (!since) return {};
@@ -480,7 +628,27 @@ export default function KnowledgeChatPage({
     };
   };
 
-  // 看门狗：生成中每 5s 检查一次，超过 150s 没有任何流事件即中止请求（服务端也有 5min 总超时兜底）。
+  /** 把累积的增量一次性刷进界面；thinking 只在内容变化时更新。 */
+  const flushStream = () => {
+    const pending = pendingDeltaRef.current;
+    if (pending) {
+      pendingDeltaRef.current = "";
+      setMessages((m) => {
+        if (!m.length) return m;
+        const copy = [...m];
+        const last = copy[copy.length - 1];
+        copy[copy.length - 1] = { ...last, text: last.text + pending };
+        return copy;
+      });
+    }
+    if (thinkingDraftRef.current !== lastThinkingFlushRef.current) {
+      lastThinkingFlushRef.current = thinkingDraftRef.current;
+      setThinkingDraft(thinkingDraftRef.current);
+    }
+  };
+
+  // 看门狗：生成中每 5s 检查一次，超过 150s 没有任何流事件即中止请求。
+  // 服务端执行期每 10s 发 calling 心跳、并有 120s 总超时，正常情况下会先由服务端收尾。
   useEffect(() => {
     if (!busy) return;
     const id = setInterval(() => {
@@ -532,6 +700,12 @@ export default function KnowledgeChatPage({
     abortRef.current = controller;
     lastActivityRef.current = Date.now();
     watchdogFiredRef.current = false;
+    // 本轮缓冲复位并启动 60ms 合并刷新；收尾时统一清理并 flush，避免最后一段增量丢失。
+    pendingDeltaRef.current = "";
+    lastThinkingFlushRef.current = "";
+    thinkingActiveRef.current = false;
+    if (streamFlushRef.current) clearInterval(streamFlushRef.current);
+    streamFlushRef.current = setInterval(flushStream, 60);
     try {
       await streamSse(
         "/api/kb-chat",
@@ -560,20 +734,30 @@ export default function KnowledgeChatPage({
             if (typeof data.hasRules === "boolean") setHasRules(data.hasRules);
             if (data.mode === "local") setVia("local");
           },
+          // 服务端执行期心跳：推理/工具调用期间没有正文增量，也需要刷新活跃时间，
+          // 否则看门狗会把正常的长任务误判为挂死并中止请求。
+          onCalling: () => {
+            lastActivityRef.current = Date.now();
+            // 心跳除了保活，还必须给界面一个「仍在执行」的信号：
+            // 工具结束后模型可能长时间无增量，只有打字点会让用户以为卡死。
+            setToolActivity((current) => current ?? "模型正在处理，请稍候…");
+          },
           onThinking: (text) => {
             lastActivityRef.current = Date.now();
             // 思考阶段：展示「正在思考…」，正文累积到折叠块，完成后可展开回看。
+            // 逐字 setState 会产生大量重渲染，这里只累加，由 flushStream 每 60ms 刷新一次。
+            thinkingActiveRef.current = true;
             setThinking(true);
             setToolActivity(null);
-            if (text) {
-              thinkingDraftRef.current += text;
-              setThinkingDraft(thinkingDraftRef.current);
-            }
+            // 工具调用后再次出现推理增量：清除结束时间，让计时继续走，而不是冻结在旧秒数。
+            setThinkingClock((c) => (c && c.ended != null ? { ...c, ended: null } : c));
+            if (text) thinkingDraftRef.current += text;
           },
           onTool: (event) => {
             lastActivityRef.current = Date.now();
+            thinkingActiveRef.current = false;
             setThinking(false);
-            setThinkingClock((c) => (c && c.ended == null ? { ...c, ended: Date.now() } : c));
+            // 不写 ended：工具阶段也持续计时，秒数连续增长；只由首个正文增量或收尾结束计时。
             if (event.phase === "start") {
               const labels: Record<string, string> = {
                 kb_list: "正在查看知识库目录",
@@ -584,7 +768,8 @@ export default function KnowledgeChatPage({
               };
               setToolActivity(labels[event.name] ?? `正在执行 ${event.name}`);
             } else {
-              setToolActivity(null);
+              // 工具结束到模型下一次输出之间常有空档：保留等待提示，避免界面静止。
+              setToolActivity("模型正在处理，请稍候…");
             }
           },
           onProposal: (proposal) => {
@@ -596,17 +781,21 @@ export default function KnowledgeChatPage({
           },
           onDelta: (text) => {
             lastActivityRef.current = Date.now();
-            setThinking(false);
-            setThinkingClock((c) => (c && c.ended == null ? { ...c, ended: Date.now() } : c));
+            // 首个正文增量结束思考计时；后续增量只入缓冲，避免每字一次 setState。
+            if (thinkingActiveRef.current) {
+              thinkingActiveRef.current = false;
+              setThinking(false);
+              setThinkingClock((c) => (c && c.ended == null ? { ...c, ended: Date.now() } : c));
+            }
             setToolActivity(null);
-            setMessages((m) => {
-              const copy = [...m];
-              copy[copy.length - 1] = { role: "assistant", text: copy[copy.length - 1].text + text };
-              return copy;
-            });
+            pendingDeltaRef.current += text;
           },
           onError: (msg) => {
+            flushStream();
             const finalize = finalizeThinking();
+            // error 事件之后流可能不再有 done：立即解除生成态，避免输入框一直处于禁用。
+            setBusy(false);
+            setToolActivity(null);
             setMessages((m) => {
               const copy = [...m];
               const last = copy[copy.length - 1];
@@ -615,6 +804,8 @@ export default function KnowledgeChatPage({
             });
           },
           onDone: (payload) => {
+            // 先刷完缓冲，再由服务端权威答案覆盖最后一条消息。
+            flushStream();
             setBusy(false);
             setThinking(false);
             setToolActivity(null);
@@ -671,6 +862,7 @@ export default function KnowledgeChatPage({
       );
     } catch (err) {
       // 用户停止（对齐 ZCode Stop）：保留已生成内容并标注；其余异常按失败消息处理。
+      flushStream();
       const aborted = (err as Error)?.name === "AbortError";
       const finalize = finalizeThinking();
       // 看门狗触发的中止（连接长时间无任何事件）：自动重试一次——截断本轮消息原样重发，
@@ -698,6 +890,11 @@ export default function KnowledgeChatPage({
         toast("长时间无响应，已自动中断本轮回答；可点击消息下方的「重新生成」重试", "error");
       }
     } finally {
+      if (streamFlushRef.current) {
+        clearInterval(streamFlushRef.current);
+        streamFlushRef.current = null;
+      }
+      flushStream();
       setBusy(false);
     }
   };
@@ -1062,6 +1259,10 @@ export default function KnowledgeChatPage({
         return;
       }
       // 新路径：校验通过后弹出确认框；确认后才真正创建空知识库。
+      if (initTasksRef.current.filter((task) => task.status === "running").length >= KB_INIT_MAX_TASKS) {
+        toast(`最多同时进行 ${KB_INIT_MAX_TASKS} 个创建任务，请等待其中一个完成`, "error");
+        return;
+      }
       setConfirmFolder(picked);
     } catch (err) {
       const msg = (err as Error).message || "选择文件夹失败";
@@ -1073,31 +1274,106 @@ export default function KnowledgeChatPage({
 
   const confirmCreateKnowledgeBase = async () => {
     const target = confirmFolder;
-    if (!target || creatingKb) return;
-    setCreatingKb(true);
+    if (!target) return;
+    if (initTasksRef.current.filter((task) => task.status === "running").length >= KB_INIT_MAX_TASKS) {
+      toast(`最多同时进行 ${KB_INIT_MAX_TASKS} 个创建任务，请等待其中一个完成`, "error");
+      return;
+    }
+    const taskId = `kbtask_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    // 新任务接管弹窗：此前的活动任务自动转入后台，避免出现「既不在弹窗、也不在后台提示」的隐形任务。
+    const previousActiveId = activeTaskIdRef.current;
+    updateInitTasks((prev) => [
+      ...prev.map((task) => (task.id === previousActiveId ? { ...task, minimized: true } : task)),
+      {
+        id: taskId,
+        name: target.name,
+        progress: { phase: "copy", label: "正在准备复制…" },
+        minimized: false,
+        status: "running",
+      },
+    ]);
+    activateTask(taskId);
+    setConfirmFolder(null);
+
+    const outcome: { created: CreateKnowledgeBaseFromFolderResult | null } = { created: null };
+    let failure: string | null = null;
     try {
-      const created = await createKnowledgeBaseFromFolderAction(target.path);
-      setConfirmFolder(null);
-      const options = await fetchKnowledgeOptionsAction();
-      setKbOptions(options);
-      setSelectedKbId(created.id);
-      window.dispatchEvent(new Event("tcs:kb-changed"));
-      toast(
-        created.createdFile
-          ? `知识库「${created.name}」已创建，并写入载体文件 ${created.createdFile}`
-          : `知识库「${created.name}」已创建`,
-        "success",
+      await streamSse(
+        "/api/kb-create",
+        { path: target.path },
+        {
+          onProgress: (event) => {
+            updateInitTasks((prev) => prev.map((task) => (task.id === taskId ? { ...task, progress: event } : task)));
+          },
+          onDone: (data) => {
+            outcome.created = data as CreateKnowledgeBaseFromFolderResult;
+          },
+          onError: (message) => {
+            failure = message;
+          },
+        },
       );
-      if (!entryOnly && kb && created.id !== kb.id) {
-        router.push(`/knowledge-base/chat?kb=${encodeURIComponent(created.id)}`);
-      }
     } catch (err) {
-      toast((err as Error).message || "创建失败", "error");
-    } finally {
-      setCreatingKb(false);
+      failure = (err as Error).message || "创建失败";
+    }
+
+    const created = outcome.created;
+    // 任务结束即从列表移除；是否「后台进行」决定要不要打断当前页面。
+    const ranInBackground = Boolean(initTasksRef.current.find((task) => task.id === taskId)?.minimized);
+    updateInitTasks((prev) => prev.filter((task) => task.id !== taskId));
+    if (activeTaskIdRef.current === taskId) activateTask(null);
+
+    if (!created) {
+      toast(failure || "创建失败", "error");
+      return;
+    }
+
+    const options = await fetchKnowledgeOptionsAction();
+    setKbOptions(options);
+    // 后台完成时不切换当前选中的知识库，避免打断用户正在进行的操作。
+    if (!ranInBackground) setSelectedKbId(created.id);
+    window.dispatchEvent(new Event("tcs:kb-changed"));
+    const parts = [`知识库「${created.name}」已创建`];
+    parts.push(
+      created.sourceFiles?.files
+        ? `已登记源目录 ${created.sourceFiles.files} 个文件（${formatSize(created.sourceFiles.bytes)}，原文不复制）`
+        : `已创建知识库目录 ${created.path}`,
+    );
+    const stats = created.bootstrap;
+    if (stats) {
+      if (stats.wikiPages) parts.push(`已生成 ${stats.wikiPages} 个 Wiki 模块页`);
+      if (stats.wikiImages) parts.push(`已挂载原型图 / 配图 ${stats.wikiImages} 张`);
+      parts.push(`已拆分 ${stats.pages} 个页面 / ${stats.chunks} 个检索块`);
+      if (stats.images) {
+        parts.push(
+          `图片 ${stats.images} 张，已生成描述 ${stats.captioned} 张${stats.fallback ? `（其中 ${stats.fallback} 张为替代文本）` : ""}`,
+        );
+      }
+      if (stats.nodes || stats.edges) parts.push(`图谱 ${stats.nodes} 个节点 / ${stats.edges} 条关系`);
+      if (stats.warnings.length) parts.push(`注意：${stats.warnings.slice(0, 2).join("；")}`);
+    }
+    if (created.notice) parts.push(created.notice);
+    toast(parts.join("，"), created.notice || stats?.warnings.length ? "info" : "success");
+    // 后台进行时不打断用户当前操作，只在列表刷新与 toast 中体现结果。
+    if (!entryOnly && !ranInBackground && kb && created.id !== kb.id) {
+      router.push(`/knowledge-base/chat?kb=${encodeURIComponent(created.id)}`);
     }
   };
 
+  // 初始化进度：阶段索引与百分比（done 视为全部完成）。
+  const initStepIndex =
+    activeProgress?.phase === "done"
+      ? KB_INIT_STEPS.length
+      : KB_INIT_STEPS.findIndex((step) => step.phase === activeProgress?.phase);
+  // 环形进度用阶段级比例（done 时 initStepIndex 等于阶段总数）。
+  const initRatio = Math.max(initStepIndex, 0) / KB_INIT_STEPS.length;
+  // 进度条额外叠加「阶段内子进度」（如 4/9），避免同一阶段内长时间静止被误认为卡死。
+  const initDisplayRatio = kbInitRatioOf(activeProgress);
+  const backgroundPercent = backgroundTasks.length
+    ? Math.round(kbInitRatioOf(backgroundTasks[0].progress) * 100)
+    : 0;
+  // 副标题展示本次初始化实际调用的 Pi 技能名（不是各阶段的程序步骤名）。
+  const currentInitSkill = KB_BOOTSTRAP_SKILL;
   const composer = (
     <div className="welcome-inner">
       <div className="welcome-shell">
@@ -1152,7 +1428,11 @@ export default function KnowledgeChatPage({
                     <span className="skill-menu-main">
                       <span className="skill-menu-name">{option.name}</span>
                       <span className="skill-menu-desc">
-                        {option.project_name ? `关联项目：${option.project_name}` : "全局知识"}
+                        {option.project_name
+                          ? `关联项目：${option.project_name}${option.is_global ? " · 全局" : ""}`
+                          : option.is_global
+                            ? "全局知识"
+                            : "未关联项目"}
                       </span>
                     </span>
                   </button>
@@ -1183,8 +1463,20 @@ export default function KnowledgeChatPage({
                   onClick={() => void pickFolderAndConfirm()}
                 >
                   <NavIcon name="folder" size={14} />
-                  <span>{pickingFolder ? "正在打开文件夹选择器…" : "选择文件夹"}</span>
+                  <span>{pickingFolder ? "正在打开文件夹选择器…" : "选择文件夹(New)"}</span>
                 </button>
+                {/* 后台进行中的常驻提示：弹窗收起后，用户仍能确认任务没有中断 */}
+                {backgroundTasks.length ? (
+                  <div className="kb-chip-running" role="status">
+                    <span className="kb-chip-running-dot" aria-hidden="true" />
+                    <span className="kb-chip-running-text">
+                      {backgroundTasks.length === 1
+                        ? `知识库「${backgroundTasks[0].name}」后台创建中`
+                        : `知识库「${backgroundTasks[0].name}」等 ${backgroundTasks.length} 个后台创建中`}{" "}
+                      <span className="kb-chip-running-pct">{backgroundPercent}%</span>
+                    </span>
+                  </div>
+                ) : null}
               </div>
             )}
           </div>
@@ -1433,7 +1725,13 @@ export default function KnowledgeChatPage({
         <Link className="kb-chat-back" href="/knowledge-base">返回首页</Link>
         <span className="kb-chat-top-name" title={kb.name}>{kb.name}</span>
         <span className="badge plain">{kb.category === "online" ? "在线知识库" : "本地 Wiki"}</span>
-        <span className="kb-chat-top-meta">关联项目：{kb.project_name ?? "全局知识"}</span>
+        <span className="kb-chat-top-meta">
+          {kb.project_name
+            ? `关联项目：${kb.project_name}${kb.is_global ? " · 全局" : ""}`
+            : kb.is_global
+              ? "全局知识"
+              : "未关联项目"}
+        </span>
         <div className="kb-chat-top-actions">
           {skill === "ai-knowledge-base" && (messages.length > 0 || proposals.length > 0) && (
             <button type="button" className="kb-chat-new" onClick={newConversation} disabled={busy}>
@@ -1533,9 +1831,6 @@ export default function KnowledgeChatPage({
                   const isLast = i === messages.length - 1;
                   const streamingTurn = busy && isLast;
                   const liveThinking = streamingTurn && thinkingClock != null;
-                  const thinkingElapsed = thinkingClock
-                    ? Math.max(1, Math.round(((thinkingClock.ended ?? nowMs) - thinkingClock.since) / 1000))
-                    : 0;
                   return (
                     <div key={i} className={`msg ${m.role}`}>
                       <div className="avatar">{m.role === "user" ? "我" : "AI"}</div>
@@ -1550,41 +1845,18 @@ export default function KnowledgeChatPage({
                             </div>
                           )}
                           {(m.thinking || liveThinking) && (
-                            <details className={`kb-thinking${thinking && liveThinking ? " active" : ""}`}>
-                              <summary>
-                                {/* 对齐 ZCode ReasoningTrigger：脑图标 + 「思考 · 持续了 N 秒」+ 右侧悬停显现箭头 */}
-                                <svg className="kb-thinking-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
-                                  <path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z" />
-                                  <path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z" />
-                                  <path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4" />
-                                  <path d="M17.599 6.5a3 3 0 0 0 .399-1.375" />
-                                  <path d="M6.003 5.125A3 3 0 0 0 6.401 6.5" />
-                                  <path d="M3.477 10.896a4 4 0 0 1 .585-.396" />
-                                  <path d="M19.938 10.5a4 4 0 0 1 .585.396" />
-                                  <path d="M6 18a4 4 0 0 1-1.967-.516" />
-                                  <path d="M19.967 17.484A4 4 0 0 1 18 18Z" />
-                                </svg>
-                                {thinking && liveThinking ? (
-                                  <span className="kb-thinking-shimmer">正在思考</span>
-                                ) : (
-                                  <span className="kb-thinking-label">
-                                    <span className="kb-thinking-strong">思考</span>
-                                    <span className="kb-thinking-sep">·</span>
-                                    <span>持续了 {m.thinkingSeconds ?? thinkingElapsed} 秒</span>
-                                  </span>
-                                )}
-                                {/* 未展开时单行展示最新思考（对齐 ZCode 折叠态尾行预览） */}
-                                <span className="kb-thinking-preview">
-                                  {thinkingTail(liveThinking && !m.thinking ? thinkingDraft : (m.thinking ?? ""))}
-                                </span>
-                                <svg className="kb-thinking-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
-                                  <path d="m9 18 6-6-6-6" />
-                                </svg>
-                              </summary>
-                              <pre className="kb-thinking-pre">
-                                {liveThinking && !m.thinking ? thinkingDraft : (m.thinking ?? "")}
-                              </pre>
-                            </details>
+                            <ThinkingBlock
+                              text={liveThinking && !m.thinking ? thinkingDraft : (m.thinking ?? "")}
+                              live={liveThinking}
+                              active={thinking}
+                              since={thinkingClock?.since ?? null}
+                              ended={thinkingClock?.ended ?? null}
+                              seconds={m.thinkingSeconds}
+                            />
+                          )}
+                          {/* 工具执行 / 心跳等待提示：纯文字行，不用气泡底色 */}
+                          {streamingTurn && toolActivity && (
+                            <div className="kb-msg-wait" role="status">{toolActivity}</div>
                           )}
                           {(() => {
                             // 过程提示 vs 最终正文：流式期间标记前文字作为过程提示（弱化样式，完成即隐藏）。
@@ -1809,15 +2081,13 @@ export default function KnowledgeChatPage({
 
       <Modal
         open={Boolean(confirmFolder)}
-        title="确认创建知识库"
+        title="新建知识库"
         onClose={() => setConfirmFolder(null)}
-        width={460}
+        width={480}
         footer={
           <>
-            <button className="btn" onClick={() => setConfirmFolder(null)} disabled={creatingKb}>取消</button>
-            <button className="btn primary" disabled={creatingKb} onClick={() => void confirmCreateKnowledgeBase()}>
-              {creatingKb ? "创建中…" : "确认创建"}
-            </button>
+            <button className="btn" onClick={() => setConfirmFolder(null)}>取消</button>
+            <button className="btn primary" onClick={() => void confirmCreateKnowledgeBase()}>确认</button>
           </>
         }
       >
@@ -1827,12 +2097,132 @@ export default function KnowledgeChatPage({
             <span className="kb-confirm-value">{confirmFolder?.name}</span>
           </div>
           <div className="kb-confirm-row">
-            <span className="kb-confirm-label">目录路径</span>
+            <span className="kb-confirm-label">来源目录</span>
             <span className="kb-confirm-value">{confirmFolder?.path}</span>
           </div>
+          <div className="kb-confirm-row">
+            <span className="kb-confirm-label">{confirmFolder?.mode === "adopt" ? "绑定位置" : "将解析到"}</span>
+            <span className="kb-confirm-value">{confirmFolder?.storePath}</span>
+          </div>
+          <div className="kb-confirm-row">
+            <span className="kb-confirm-label">待复制内容</span>
+            <span className="kb-confirm-value">
+              {confirmFolder?.mode === "adopt"
+                ? "已在项目存储区内，无需复制"
+                : `${confirmFolder?.fileCount ?? 0} 个文件 · ${formatSize(confirmFolder?.totalBytes ?? 0)}`}
+            </span>
+          </div>
           <p className="kb-confirm-hint">
-            确认后将以该目录初始化一个空知识库并同步其内容；目录为空时会自动写入 README.md 载体文件，供后续初始化生成规则与索引。
+            {confirmFolder?.mode === "adopt"
+              ? "该目录已在项目知识库目录内，确认后直接绑定并建立索引。"
+              : `本地文件夹内容将被只读解析，按模块生成 Wiki 笔记到项目知识库目录（${confirmFolder?.storeRoot ?? "data/wiki"}），原始目录不会被修改或删除；原文不复制进知识库。`}
           </p>
+        </div>
+      </Modal>
+
+      <Modal
+        open={Boolean(activeTask && activeTask.status === "running")}
+        title={`初始化「${activeTask?.name ?? "知识库"}」`}
+        onClose={() => {
+          /* 初始化进行中不允许关闭：中途取消会留下已复制的目录与半成品索引 */
+        }}
+        width={440}
+        className="kb-initprog-modal"
+      >
+        <div
+          className={`ux u014${activeProgress?.phase === "done" ? " is-all" : ""}`}
+          style={{ "--p": initRatio.toFixed(3) } as React.CSSProperties}
+        >
+          <div className="u014-head">
+            <div>
+              <b>{activeTask?.name ?? "新建知识库"}</b>
+              <span className="u014-sub" aria-live="polite" title={`调用 ${currentInitSkill} 技能`}>
+                <span>
+                  调用 <em className="u014-skill">{currentInitSkill}</em> 技能
+                </span>
+                <span>初始化完成</span>
+              </span>
+            </div>
+            <div className="u014-ring" aria-hidden="true">
+              <svg viewBox="0 0 48 48">
+                <circle className="bg" cx="24" cy="24" r="20" />
+                <circle className="fg" cx="24" cy="24" r="20" />
+              </svg>
+              <span className="u014-num">
+                {Math.max(initStepIndex, 0)}/{KB_INIT_STEPS.length}
+              </span>
+              <span className="u014-done">
+                <svg viewBox="0 0 16 16">
+                  <path d="M3.5 8.4l3 3 6-6.4" />
+                </svg>
+              </span>
+            </div>
+          </div>
+          <div
+            className="u014-bar"
+            role="progressbar"
+            aria-valuenow={Math.round(initDisplayRatio * 100)}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-label="初始化进度"
+          >
+            <span style={{ width: `${(initDisplayRatio * 100).toFixed(1)}%` }} />
+          </div>
+          <ul className="u014-list">
+            {KB_INIT_STEPS.map((step, idx) => {
+              const stepDone = activeProgress?.phase === "done" || idx < initStepIndex;
+              const stepActive = activeProgress?.phase !== "done" && idx === initStepIndex;
+              return (
+                <li key={step.phase}>
+                  <label className="u014-row">
+                    <input className="u014-in" type="checkbox" checked={stepDone} disabled />
+                    <span className="u014-box" aria-hidden="true">
+                      <svg viewBox="0 0 26 26">
+                        <path d="M7.5 13.5l3.8 3.8 7.4-8" />
+                      </svg>
+                    </span>
+                    <span className="u014-t">{step.label}</span>
+                    <span
+                      className="u014-tag"
+                      style={
+                        {
+                          "--k": stepDone ? "var(--ux-mint)" : stepActive ? "var(--ux-accent)" : "var(--ux-ink-3)",
+                        } as React.CSSProperties
+                      }
+                    >
+                      {stepActive &&
+                      activeProgress &&
+                      typeof activeProgress.total === "number" &&
+                      activeProgress.total > 0
+                        ? `${activeProgress.done ?? 0}/${activeProgress.total}`
+                        : stepDone
+                          ? "完成"
+                          : stepActive
+                            ? "进行中"
+                            : "等待"}
+                    </span>
+                  </label>
+                </li>
+              );
+            })}
+          </ul>
+          <div className="u014-foot">
+            <button
+              type="button"
+              className="btn sm primary"
+              onClick={() => {
+                if (!activeTask) return;
+                // 只收起弹窗，不中断请求：该任务转入后台继续跑完，完成后 toast 提示。
+                updateInitTasks((prev) =>
+                  prev.map((task) => (task.id === activeTask.id ? { ...task, minimized: true } : task)),
+                );
+                activateTask(null);
+                toast("初始化已转入后台，完成后会提示", "info");
+              }}
+            >
+              后台进行
+            </button>
+          </div>
         </div>
       </Modal>
     </div>

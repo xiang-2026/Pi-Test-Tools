@@ -76,6 +76,7 @@ function buildPrompt(
     ...writeRules(permission),
     "上传文档中的图片引用（![](/api/files/...) 或 HTTP 外链）在沉淀为笔记时必须原样保留 Markdown 图片语法与 alt 文本（放在正文对应位置或页面「## 配图」小节），禁止改为纯文字描述或省略——平台靠该语法索引图片并让图片参与检索。",
     "回答图片能力：用户询问界面图 / 流程图 / 配图相关内容时，先用 kb_images 检索库内图片，把相关图片用返回的 Markdown 图片语法 ![](url) 直接嵌入【最终回答】正文的对应位置（平台会渲染展示），并注明来源页面；不要只给文字描述。",
+    "图片 URL 只能使用 kb_images 返回的地址，或原文中已存在的 /api/files、http(s) 完整地址；禁止用 ../ 相对路径自行拼接 /api/files 链接（会 404 破图）。",
     `本环境没有 Obsidian CLI，也没有 bash / write / edit 工具，请使用 ${KB_TOOL_NAMES.join(" / ")}。`,
     "",
     "【对话历史】",
@@ -86,6 +87,7 @@ function buildPrompt(
     "",
     "请按 ai-knowledge-base 技能先判断意图（初始化 / 检索 / 更新 / 新增 / 混合），再执行。规则文件缺失时，先提出初始化提案；回答必须基于库内内容并注明来源。",
     "执行纪律：工具调用尚未全部完成时，不要输出任何过程叙述（包括开场白与进度说明）——需要工具就直接调用，只在全部完成后输出唯一的最终回答。",
+    "效率约束：检索类问题优先用 kb_search 获取片段；确需全文时最多完整读取 3 个文件，不要逐篇通读整个知识库；工具调用达到 12 次仍未完成时，立即基于已获得的内容作答，并注明未覆盖的部分。",
     `最终回答格式（必须遵守）：最终回答必须以单独一行「${KB_FINAL_MARK}」开头。若确有必要交代过程，过程说明放在该标记之前且控制在一行以内；平台只把标记之后的内容当作结论展示。`,
     "对话历史中可能出现其他执行权限模式下的操作记录（例如「已直接写入」）；不要讨论或纠结历史模式差异，一律以本轮【执行权限】为准执行。",
     permission.mode === "yolo"
@@ -161,8 +163,9 @@ export async function runKbAgent(input: {
   });
 
   // 总超时兜底：LLM 调用或工具执行悬挂时（模型卡死 / 网络停滞），SSE 流会一直不结束，
-  // 前端 busy 永远无法复位（表现为「流程卡死」）。这里强制在超时后以错误收尾并释放会话。
-  const timeoutMs = Math.max(60_000, Number(process.env.KB_AGENT_TIMEOUT_MS ?? 300_000));
+  // 前端 busy 永远无法复位（表现为「流程卡死」）。默认 120s，应早于前端 150s 看门狗——
+  // 由服务端先收尾并落库错误/降级消息，避免前端 abort 后本轮结果被丢弃、历史只剩用户消息。
+  const timeoutMs = Math.max(60_000, Number(process.env.KB_AGENT_TIMEOUT_MS ?? 120_000));
   let timeoutId: ReturnType<typeof setTimeout> | undefined;
   const withTimeout = <T>(p: Promise<T>): Promise<T> =>
     Promise.race([
@@ -186,9 +189,13 @@ export async function runKbAgent(input: {
       throw new Error("模型输出长度超限（PI_MAX_TOKENS），请调大上限或拆分文档后重试");
     }
 
-    // 提前结束兜底：整轮没有任何交付物（无提案、无直接写入）时，模型可能只是输出了过程叙述。
-    // 追问一次：未完成则继续执行工具，已完成则重述最终结论——对正常检索问答只多一轮总结，对中断任务则恢复执行。
-    if (delivered === 0) {
+    // 提前结束兜底：只有「本轮既无交付物，也没有像样的正文」时才追问一次
+    // （模型可能只输出了过程叙述，或在工具调用之间提前收尾）。
+    // 正常检索问答本身就没有交付物，但有完整正文——若也追问，会让每次问答都多跑一轮：
+    // 用户已看到回答，界面却继续「思考」，长任务因此翻倍耗时甚至超时。
+    const textSoFar = (session.getLastAssistantText() ?? "").trim();
+    const looksComplete = textSoFar.length >= 120 || textSoFar.includes(KB_FINAL_MARK);
+    if (delivered === 0 && !looksComplete) {
       console.warn("[kb-agent] 本轮无任何交付物，自动追问一次以确认/恢复执行");
       await withTimeout(
         session.prompt(

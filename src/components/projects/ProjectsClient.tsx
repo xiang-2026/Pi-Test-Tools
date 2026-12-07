@@ -52,10 +52,10 @@ export default function ProjectsClient({ initial }: { initial: Page<Project> }) 
   const columns = useMemo<ColumnDef<Project>[]>(
     () => [
       { id: "id", header: "ID", accessorKey: "id", size: 100 },
-      { id: "name", header: "项目名称", accessorKey: "name", size: 150 },
+      { id: "name", header: "项目名称", accessorKey: "name", size: 150, enableSorting: false },
       { id: "members", header: "项目负责人", size: 170, enableSorting: false },
       { id: "kb", header: "关联知识库", size: 160, enableSorting: false },
-      { id: "case_count", header: "关联用例数量", accessorKey: "case_count", size: 110 },
+      { id: "case_count", header: "关联用例数量", accessorKey: "case_count", size: 110, enableSorting: false },
       { id: "updated", header: "更新时间", accessorKey: "updated_at", size: 165 },
       { id: "op", header: "操作", size: 130, enableSorting: false, enableResizing: false, enableHiding: false },
     ],
@@ -250,7 +250,7 @@ export default function ProjectsClient({ initial }: { initial: Page<Project> }) 
       <div className="page-head">
         <div>
           <h1 className="page-title">项目管理</h1>
-          <div className="page-sub">维护项目负责人、PRD 文档与知识库关联。</div>
+          <div className="page-sub">维护项目负责人与知识库关联。</div>
         </div>
       </div>
 
@@ -274,10 +274,15 @@ export default function ProjectsClient({ initial }: { initial: Page<Project> }) 
         </div>
         <button className="btn" onClick={reset}>重置</button>
         <button className="btn primary" disabled={isPending} onClick={() => load(1)}>搜索</button>
-        {/* 操作组独占第二行并保持右对齐（flex-basis:100% 强制换行，位置仍在右侧） */}
-        <div className="filter-actions">
-          <button className="btn primary filter-row2-create" onClick={() => { setEditing(null); setDialogOpen(true); }}>新建项目</button>
-        </div>
+        <button
+          className="btn primary filter-create"
+          onClick={() => {
+            setEditing(null);
+            setDialogOpen(true);
+          }}
+        >
+          新建项目
+        </button>
       </div>
 
       <div className="card">

@@ -22,7 +22,7 @@ import EmptySearch from "@/components/ui/EmptySearch";
 import DateRangePicker from "@/components/ui/DateRangePicker";
 import CaseDialog from "./CaseDialog";
 import ExportDialog from "./ExportDialog";
-import { deleteTestCaseAction, fetchTestCasesAction, nextTestCaseIdAction } from "@/actions/testcases";
+import { deleteTestCaseAction, fetchAllTestCaseIdsAction, fetchTestCasesAction, nextTestCaseIdAction } from "@/actions/testcases";
 import type { Page, Project, TestCase, TestCaseRow } from "@/lib/types";
 
 const PAGE_SIZE = 5;
@@ -131,9 +131,9 @@ export default function TestCasesClient({ initial, projects, initialProjectId = 
       { id: "id", header: "ID", accessorKey: "id", size: 112 },
       { id: "name", header: "用例描述/标题", accessorKey: "name", size: 210 },
       { id: "module", header: "所属模块", accessorKey: "module", size: 135 },
-      { id: "pre", header: "前置条件", size: 220, enableSorting: false },
-      { id: "steps", header: "操作步骤", size: 255, enableSorting: false },
-      { id: "expected", header: "预期结果", size: 250, enableSorting: false },
+      { id: "pre", header: "前置条件", size: 240, enableSorting: false },
+      { id: "steps", header: "操作步骤", size: 285, enableSorting: false },
+      { id: "expected", header: "预期结果", size: 280, enableSorting: false },
       { id: "priority", header: "等级", accessorKey: "priority", size: 84 },
       { id: "project", header: "关联项目", accessorKey: "project_name", size: 132 },
       { id: "updated", header: "更新时间", accessorKey: "updated_at", size: 156 },
@@ -195,7 +195,6 @@ export default function TestCasesClient({ initial, projects, initialProjectId = 
   const hasFilter = Boolean(projectId || keyword || from || to);
   const toggleAll = (checked: boolean) => setSelected(checked ? data.items.map((c) => c.id) : []);
   const toggleOne = (id: string) => setSelected((s) => (s.includes(id) ? s.filter((x) => x !== id) : [...s, id]));
-  const exportIds = selected.length ? selected : data.items.map((c) => c.id);
 
   const openCreate = () => {
     // 归属项目优先取当前筛选的项目，未筛选时取第一个项目
@@ -369,8 +368,8 @@ export default function TestCasesClient({ initial, projects, initialProjectId = 
         </div>
         <button className="btn" onClick={reset}>重置</button>
         <button className="btn primary" onClick={() => load(1)}>搜索</button>
-        {/* 操作组独占第二行并保持右对齐（flex-basis:100% 强制换行，位置仍在右侧） */}
-        <div className="filter-actions">
+        {/* 操作组与筛选控件同排、贴行尾（与项目管理一致）；窄屏空间不足时整组换行仍靠右 */}
+        <div className="filter-actions is-inline">
           <button className="btn primary filter-row2-create" onClick={openCreate}>
             <NavIcon name="plus" size={14} />
             新增
@@ -449,7 +448,21 @@ export default function TestCasesClient({ initial, projects, initialProjectId = 
         onClose={() => { setEditing(null); setCreating(null); }}
         onSaved={() => load(page)}
       />
-      <ExportDialog open={exportOpen} ids={exportIds} onClose={() => setExportOpen(false)} />
+      <ExportDialog
+        open={exportOpen}
+        selectedIds={selected}
+        pageIds={data.items.map((c) => c.id)}
+        total={data.total}
+        loadAllIds={() =>
+          fetchAllTestCaseIdsAction({
+            projectId: projectId || undefined,
+            keyword,
+            updatedFrom: from,
+            updatedTo: to,
+          })
+        }
+        onClose={() => setExportOpen(false)}
+      />
 
       <Popconfirm
         open={removeId !== null}
