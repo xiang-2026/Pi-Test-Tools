@@ -11,8 +11,9 @@ data/*.db-journal
 data/*.db-wal
 data/*.db-shm
 data/uploads/
-# 知识库存放区（运行时数据，整目录不入库）
-data/wiki/
+# 知识库存放区：目录本身保留（.gitkeep 占位），运行时内容不入库
+data/wiki/*
+!data/wiki/.gitkeep
 .DS_Store
 # 一键启动自动下载的 Node 运行时
 .runtime/
