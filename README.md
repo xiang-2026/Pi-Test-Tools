@@ -1,5 +1,13 @@
 # 测试用例智能生产平台 · Test Case Studio
 
+![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A522.19-339933?logo=node.js&logoColor=white)
+![Next.js](https://img.shields.io/badge/Next.js-15-black?logo=next.js&logoColor=white)
+![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)
+![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?logo=typescript&logoColor=white)
+![SQLite](https://img.shields.io/badge/SQLite-node%3Asqlite-003B57?logo=sqlite&logoColor=white)
+![Pi SDK](https://img.shields.io/badge/Pi-Coding%20Agent%20SDK-E9573F)
+![Topics](https://img.shields.io/badge/tags-llm%20%7C%20rag%20%7C%20ai--agent%20%7C%20qa%20%7C%20testing-2088FF)
+
 基于 **Pi Coding Agent SDK + Next.js + SQLite（node:sqlite）** 的测试用例智能生产平台：以对话驱动工作流，覆盖「需求解析 → 澄清 → 拆解 → 知识库检索 → 测试点 → 用例 → 评审 → 确认」全流程，并配套项目 / 用例管理、知识库（RAG）与使用帮助
 
 ## 功能一览
