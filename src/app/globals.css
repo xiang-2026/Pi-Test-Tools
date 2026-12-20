@@ -201,6 +201,8 @@ button { font-family: inherit; }
 .sidebar-toggle:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
 .sidebar-toggle svg { transition: transform .5s var(--ux-spring); }
 .sidebar.collapsed .sidebar-toggle svg { transform: rotate(180deg); }
+/* 窄屏由 Sidebar 强制进入图标轨，不再提供会重新撑宽页面的展开入口 */
+@media (max-width: 720px) { .sidebar-toggle { display: none; } }
 /* 系统设置入口：收进底部用户卡的右侧，仅保留图标（ghost 方形按钮，卡片是浅色渐变） */
 .sidebar-settings {
   margin-left: auto; flex-shrink: 0;
@@ -1038,8 +1040,9 @@ button { font-family: inherit; }
 }
 
 /* ---------- Knowledge Base Detail ---------- */
-/* width:100% 防止在 .main（flex 纵向容器）里因 margin:0 auto 退化为 fit-content，导致 Wiki 页签比可用宽度窄 */
-.kb-detail { width: 100%; max-width: 1360px; margin: 0 auto; padding-bottom: 48px; }
+/* 与首页一致：取消 max-width 限宽居中（宽屏会产生大块左右留白），在主内容区内全宽铺开；
+   横向只保留自适应页边距 clamp(24px,2vw,40px)，宽屏上限 40px。 */
+.kb-detail { width: 100%; max-width: none; margin: 0; padding: 28px clamp(24px, 2vw, 40px) 48px; }
 .kb-detail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; }
 .kb-detail-title-row { display: flex; gap: 14px; align-items: flex-start; min-width: 0; }
 .kb-detail-icon {
@@ -4237,14 +4240,15 @@ table.data th.pinned-col::after { content: ""; position: absolute; top: 0; botto
    超出部分在「编辑记录」卡片内部滑动（表体 + 分页同容器滚动，分页不固定）。 */
 .dashboard-home {
   height: 100vh;
-  padding: 32px 40px var(--shell-bottom-gap);
+  /* 全宽铺开：左右只保留正常页边距，宽屏不再因内容限宽居中产生大块留白 */
+  padding: 32px clamp(24px, 2vw, 40px) var(--shell-bottom-gap);
   background: transparent;
   display: flex;
   overflow: hidden;
 }
 .dashboard-inner {
   flex: 1; min-width: 0; min-height: 0;
-  width: 100%; max-width: 1200px; margin: 0 auto;
+  width: 100%; max-width: none; margin: 0;
   display: flex; flex-direction: column;
 }
 .dashboard-inner > .dash-head,
@@ -4444,7 +4448,8 @@ table.data th.pinned-col::after { content: ""; position: absolute; top: 0; botto
 @media (max-width: 1100px) {
   .dashboard-home { padding: 28px 28px var(--shell-bottom-gap); }
   .dash-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .dash-charts { grid-template-columns: 1fr; }
+  /* minmax(0, 1fr)：允许卡片小于 min-content，否则窄屏下环图会把网格撑出视口 */
+  .dash-charts { grid-template-columns: minmax(0, 1fr); }
 }
 /* 仅窄屏（图表堆成单列，必然超过一屏）退回整页滚动；
    高度方向不再降级——矮屏时靠上面的 clamp 尺寸自适应，底边始终锁死 */
@@ -4475,9 +4480,11 @@ table.data th.pinned-col::after { content: ""; position: absolute; top: 0; botto
   .dash-head { flex-direction: column; align-items: flex-start; gap: 18px; }
   .dash-actions { width: 100%; }
   .dash-btn { flex: 1; }
-  .dash-stats { grid-template-columns: 1fr; }
+  .dash-stats { grid-template-columns: minmax(0, 1fr); }
   .dash-card { min-height: 0; padding: 20px; }
   .dash-pie { flex-direction: column; gap: 18px; min-height: 0; }
+  /* 极窄屏允许环图继续等比缩小，不被 clamp 的 140px 下限撑出卡片 */
+  .dash-pie svg { max-width: 100%; }
   /* 竖排时图例独占一行 */
   .dash-legend { width: 100%; }
   .dash-log-card { padding: 20px; }

@@ -31,6 +31,8 @@ const DEFAULT_W = 208;
 const MIN_W = 150;
 const MAX_W = 420;
 const COLLAPSED_W = 62;
+/** 窄屏强制使用图标轨：避免 208px 侧栏与首页卡片最小内容宽度共同撑出横向滚动。 */
+const NARROW_SIDEBAR_QUERY = "(max-width: 720px)";
 const LS_WIDTH = "tcs.sidebarWidth";
 const LS_COLLAPSED = "tcs.sidebarCollapsed";
 const LS_TASKS_OPEN = "tcs.tasksOpen";
@@ -141,6 +143,7 @@ export default function Sidebar() {
 
   const [width, setWidth] = useState(DEFAULT_W);
   const [collapsed, setCollapsed] = useState(false);
+  const [narrow, setNarrow] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [hydrated, setHydrated] = useState(false);
 
@@ -222,9 +225,25 @@ export default function Sidebar() {
 
   /** 收起态点击导航图标：展开侧边栏并由用户手动接管布局（清除自动收起标记，后续自动收起/还原恢复生效）。 */
   const expandFromRail = useCallback(() => {
+    // 窄屏保持图标轨；展开态没有足够空间容纳业务卡片，会重新引入横向滚动。
+    if (narrow) return;
     autoCollapsedRef.current = false;
     setCollapsed(false);
-  }, []);
+  }, [narrow]);
+
+  // 时机 3：窄屏强制收起为图标轨，恢复宽屏后还原用户偏好。
+  // 与路由/文稿面板的自动收起共用同一条「不写用户偏好」通道。
+  useIsomorphicLayoutEffect(() => {
+    const media = window.matchMedia(NARROW_SIDEBAR_QUERY);
+    const apply = () => {
+      setNarrow(media.matches);
+      if (media.matches) autoCollapse();
+      else restoreCollapse();
+    };
+    apply();
+    media.addEventListener("change", apply);
+    return () => media.removeEventListener("change", apply);
+  }, [autoCollapse, restoreCollapse]);
 
   // 时机 1：仅当「在任务页输入需求描述、点击发送首次进入对话页」时收起一次。
   // 触发与否由发送动作写入的一次性标记决定——手动点击侧边栏的历史会话、从其它页面点进对话、
@@ -533,12 +552,14 @@ export default function Sidebar() {
       <button
         className="sidebar-toggle"
         onClick={() => {
-          // 用户手动切换即接管布局：清除「自动收起」标记，之后的自动收起/还原重新生效。
+          // 窄屏固定图标轨；宽屏下用户手动切换即接管布局（之后的自动收起/还原重新生效）。
+          if (narrow) return;
           autoCollapsedRef.current = false;
           setCollapsed((c) => !c);
         }}
-        title={collapsed ? "展开侧边栏" : "收起侧边栏"}
-        aria-label={collapsed ? "展开侧边栏" : "收起侧边栏"}
+        disabled={narrow}
+        title={narrow ? "窄屏下使用收起模式" : collapsed ? "展开侧边栏" : "收起侧边栏"}
+        aria-label={narrow ? "窄屏下使用收起模式" : collapsed ? "展开侧边栏" : "收起侧边栏"}
         aria-expanded={!collapsed}
       >
         <NavIcon name="chevron-left" size={16} />
@@ -560,11 +581,8 @@ export default function Sidebar() {
                     aria-current={active ? "page" : undefined}
                     title={collapsed ? item.label : "进入知识库"}
                   onClick={(event) => {
-                    // 收起态点击知识库图标：该分组带子列表，直接展开侧边栏（手动接管，写偏好）
-                    if (collapsed) {
-                      autoCollapsedRef.current = false;
-                      setCollapsed(false);
-                    }
+                    // 收起态点击知识库图标：宽屏展开子列表；窄屏保持图标轨，仅导航。
+                    if (collapsed) expandFromRail();
                     // 点击即导航并展开子列表：与其他 tab 一致的即时反馈（原两段式首次点击只收列表、页面不动，感知为切换延迟）
                     event.preventDefault();
                     setKnowledgeOpen(true);
