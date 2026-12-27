@@ -5,7 +5,8 @@ export type MdBlock =
   | { type: "heading"; level: 1 | 2 | 3; text: string }
   | { type: "paragraph"; text: string }
   | { type: "list"; ordered: boolean; items: string[] }
-  | { type: "code"; lang: string; text: string }
+  /** closed=false：流式输出时围栏尚未闭合，渲染器据此推迟解析（如 Mermaid 图）。 */
+  | { type: "code"; lang: string; text: string; closed: boolean }
   | { type: "quote"; text: string }
   /** Obsidian callout：`> [!kind] 标题` 开头的引用块，正文逐行保留。 */
   | { type: "callout"; kind: string; title: string; lines: string[] }
@@ -25,18 +26,21 @@ export function parseMarkdown(src: string): MdBlock[] {
       i++;
       continue;
     }
-    // 代码块
-    const fence = line.match(/^```(\w*)\s*$/);
+    // 代码块：围栏行允许带附加信息（```mermaid title=x、```c++），闭合行须与开围栏等长；
+    // 未闭合时读到行尾为止并标记 closed=false。
+    const fence = line.match(/^(`{3,})(\w*)/);
     if (fence) {
-      const lang = fence[1] ?? "";
+      const closing = new RegExp(`^${fence[1]}\\s*$`);
+      const lang = fence[2].toLowerCase();
       const buf: string[] = [];
       i++;
-      while (i < lines.length && !/^```\s*$/.test(lines[i])) {
+      while (i < lines.length && !closing.test(lines[i])) {
         buf.push(lines[i]);
         i++;
       }
-      i++; // 跳过结束 fence
-      blocks.push({ type: "code", lang, text: buf.join("\n") });
+      const closed = i < lines.length;
+      i++; // 跳过结束 fence（未闭合时已到行尾）
+      blocks.push({ type: "code", lang, text: buf.join("\n"), closed });
       continue;
     }
     // 标题
@@ -50,6 +54,13 @@ export function parseMarkdown(src: string): MdBlock[] {
     // 分隔线
     if (/^(-{3,}|\*{3,})\s*$/.test(line)) {
       blocks.push({ type: "hr" });
+      i++;
+      continue;
+    }
+    // HTML 注释（<!-- … -->）：按 Markdown 语义不可见——平台生成标记（<!-- generated-by: … -->）
+    // 是元数据不是正文，标准渲染里浏览器本就不显示它；这里同样整块跳过（注释可跨多行）。
+    if (line.trimStart().startsWith("<!--")) {
+      while (i < lines.length && !lines[i].includes("-->")) i++;
       i++;
       continue;
     }
@@ -112,6 +123,11 @@ export function parseMarkdown(src: string): MdBlock[] {
       !/^>\s?/.test(lines[i])
     ) {
       buf.push(lines[i]);
+      i++;
+    }
+    // 兜底保证推进：若某行被所有块规则的守卫拒绝又不属于任何块，按普通文本消费，避免死循环
+    if (!buf.length) {
+      buf.push(line);
       i++;
     }
     blocks.push({ type: "paragraph", text: buf.join(" ") });

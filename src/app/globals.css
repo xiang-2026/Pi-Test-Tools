@@ -1213,11 +1213,6 @@ button { font-family: inherit; }
 .kb-empty.small { padding: 24px 16px; }
 /* Wiki 页面列表/详情（对齐 WeKnora 的页面浏览器） */
 /* ---------- Wiki 工作台（WeKnora 风格两栏：页面树 + 浏览/编辑） ---------- */
-.wiki-llm-progress {
-  padding: 6px 8px; border-radius: 8px; background: rgba(0, 0, 0, 0.03); border: 1px solid var(--border);
-  font-size: 11px; line-height: 1.5; color: var(--text-3);
-  max-height: 72px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
-}
 .kb-tag {
   display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
   background: rgba(0, 0, 0, 0.05); color: var(--text-2); font-size: 11px; line-height: 1.4;
@@ -1256,9 +1251,19 @@ button { font-family: inherit; }
 .wiki-viewer-content { min-width: 0; }
 .wiki-viewer-content .md { font-size: 14px; line-height: 1.75; }
 .wiki-viewer-content .md img { max-width: 100%; border-radius: 10px; border: 1px solid var(--border); }
-/* Obsidian 风格笔记属性面板（对齐 Obsidian Properties 视图） */
+/* Obsidian 风格笔记属性面板（对齐 Obsidian Properties 视图）：可收起，默认折叠 */
 .wiki-viewer-props { display: flex; flex-direction: column; gap: 2px; padding: 4px 0 8px; }
-.wiki-viewer-props-head { margin-bottom: 6px; font-size: 15px; font-weight: 600; color: var(--text); }
+.wiki-viewer-props-toggle {
+  display: flex; align-items: center; gap: 8px; width: 100%; margin: 0 0 6px; padding: 7px 10px;
+  border: 0; border-radius: 10px; background: var(--surface-soft); cursor: pointer; font-family: inherit; text-align: left;
+}
+.wiki-viewer-props-toggle:hover { background: var(--surface-soft-2); }
+.wiki-viewer-props-toggle > svg { margin-left: auto; color: var(--text-3); }
+.wiki-viewer-props-head { font-size: 15px; font-weight: 600; color: var(--text); }
+.wiki-viewer-props-count {
+  padding: 0 7px; border-radius: 999px; background: var(--surface-soft-2, var(--surface-soft));
+  color: var(--text-3); font-size: 11.5px; line-height: 1.7; font-weight: 500;
+}
 .wiki-viewer-prop-row { display: flex; align-items: center; gap: 12px; min-height: 30px; font-size: 14px; line-height: 1.5; }
 .wiki-viewer-prop-key {
   flex-shrink: 0; width: 200px; display: inline-flex; align-items: center; gap: 8px;
@@ -2895,6 +2900,24 @@ table.data.log-table tr.row-empty:hover td { background: transparent; }
 /* 文档解析保留的图片（MinerU 产物）：随容器缩放，单独成行 */
 .md img { display: block; max-width: 100%; height: auto; margin: 10px 0; border: 1px solid var(--border); border-radius: 8px; }
 
+/* Mermaid 图（```mermaid 代码块）：浅色面板 + 右上角工具条（放大 / 复制 / 下载）。
+   对话气泡带 white-space: pre-wrap，这里显式还原，避免渗进 SVG 文字。 */
+.md-diagram { position: relative; margin: 10px 0; padding: 14px 12px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-soft); white-space: normal; overflow-x: auto; }
+.md-diagram-body { display: flex; justify-content: center; }
+.md-diagram-body svg { max-width: 100%; height: auto; }
+.md-diagram-toolbar { position: absolute; top: 6px; right: 8px; display: flex; gap: 2px; }
+.md-diagram-btn { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 8px; background: transparent; color: var(--text-3); cursor: pointer; }
+.md-diagram-btn:hover { background: var(--surface-soft-2); color: var(--text); }
+.md-diagram-btn:disabled { opacity: .4; cursor: default; }
+.md-diagram-btn.copied { color: var(--success); }
+/* 流式输出中围栏尚未闭合的占位 */
+.md-diagram-pending { padding: 18px 0; text-align: center; color: var(--text-3); font-size: 12.5px; }
+.md-diagram-error { padding: 12px 14px; text-align: center; color: var(--text-3); font-size: 12.5px; }
+.md-diagram-error-note { margin-bottom: 8px; text-align: left; color: var(--warning); }
+.md-diagram-error pre { margin: 0; text-align: left; }
+/* 放大弹层：图撑满弹层宽度 */
+.md-diagram-body-lg svg { max-width: none; width: 100%; }
+
 /* ---------- Help page ---------- */
 /* 使用说明：单卡片内左右两栏（目录 | 内容），中间细分隔线 */
 /* ---------- 使用说明：文档站式三栏（左页面导航 / 中正文 / 右本页目录，参考 Trae docs） ---------- */
@@ -3659,8 +3682,8 @@ table.data th.pinned-col::after { content: ""; position: absolute; top: 0; botto
 .kb-confirm-value { font-size: 13px; color: var(--text); word-break: break-all; }
 .kb-confirm-hint { margin: 0; font-size: 12px; line-height: 1.6; color: var(--text); }
 .kb-confirm-hint strong { font-weight: 600; }
-/* 同步弹窗的「强制重建」选项：复选框 + 两行说明 */
-.kb-sync-force { display: flex; align-items: flex-start; gap: 8px; margin-bottom: 10px; cursor: pointer; user-select: none; }
+/* 同步弹窗的「轻量同步 / 强制重建」互斥选项：复选框 + 两行说明，行距交给 .kb-confirm-rows 的 gap */
+.kb-sync-force { display: flex; align-items: flex-start; gap: 8px; cursor: pointer; user-select: none; }
 .kb-sync-force-check { display: inline-flex; flex-shrink: 0; margin-top: 2px; }
 .kb-sync-force-text { display: flex; flex-direction: column; gap: 2px; font-size: 12px; line-height: 1.5; }
 .kb-sync-force-text strong { font-size: 12.5px; font-weight: 500; color: var(--text); }
@@ -4020,7 +4043,44 @@ table.data th.pinned-col::after { content: ""; position: absolute; top: 0; botto
   background: var(--surface-soft); color: var(--text-3);
   font-size: 12.5px; line-height: 1.6;
 }
+/* 来源脚注 [^K编号] 上标标记与回答下方的可核对来源块（借鉴 Knowly 段落块编号引用） */
+.kb-cite-mark {
+  margin: 0 1px; padding: 0 3px; border-radius: 5px;
+  background: var(--surface-soft); color: var(--text-2);
+  font-size: 10px; line-height: 1.4; font-weight: 500;
+  vertical-align: super; user-select: none;
+}
+.kb-cite-mark.clickable { cursor: pointer; }
+.kb-cite-mark.clickable:hover { background: var(--lavender-soft); color: var(--text); }
+.kb-citations {
+  margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border);
+  display: flex; flex-direction: column; gap: 6px; white-space: normal;
+}
+.kb-citations-title { font-size: 11.5px; color: var(--text-3); }
+.kb-citation-item { display: flex; gap: 6px; align-items: flex-start; font-size: 12px; line-height: 1.55; }
+.kb-citation-key {
+  flex-shrink: 0; margin-top: 1px; padding: 0 4px; border: 0; border-radius: 5px; cursor: pointer;
+  background: var(--surface-soft); color: var(--text-2); font-size: 11px; line-height: 1.6;
+}
+.kb-citation-key:hover { background: var(--lavender-soft); color: var(--text); }
+.kb-citation-main { min-width: 0; }
+.kb-citation-path { color: var(--text-3); font-size: 11.5px; overflow-wrap: anywhere; }
+.kb-citation-text {
+  color: var(--text-2); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden; overflow-wrap: anywhere;
+}
 /* 等待 / 工具执行提示：纯文字行，不使用气泡底色 */
+.md-diagram-error-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+/* 图表渲染失败的「重新生成」按钮（对齐 Knowly diagram_regenerate） */
+.md-diagram-regen {
+  display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; white-space: nowrap;
+  padding: 2px 8px; border-radius: 7px; font-size: 11.5px; font-weight: 500;
+  color: var(--text-2);
+}
+.md-diagram-regen:hover { background: var(--lavender-soft); color: var(--text); }
+.md-diagram-error .md-diagram-error-note { min-width: 0; }
 .kb-msg-wait { margin: 2px 0 8px; color: var(--text-3); font-size: 12.5px; line-height: 1.6; }
 .kb-chat-thread .msg { animation: kbMsgIn .18s ease; }
 
@@ -4991,3 +5051,22 @@ table.cases-table td.pinned-left::after {
 /* 卡片上方的任务条 / 「选择知识库」芯片行同步幽灵化（扇形顶部标签会悬浮到该行；生成用例与知识库两页共用） */
 .welcome-shell .welcome-box-head { transition: opacity .25s var(--ux-ease); }
 .welcome-shell:has(.u011.is-open) .welcome-box-head { opacity: .12; }
+
+/* 同义词表管理弹窗（借鉴 Knowly 全局词表）：主词 + 别名同义组 */
+.kb-lexicon-hint { margin: 0 0 10px; font-size: 12px; line-height: 1.6; color: var(--text-3); }
+.kb-lexicon-list {
+  display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow: auto;
+  margin-bottom: 12px; padding-right: 2px;
+}
+.kb-lexicon-row {
+  display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-radius: 8px;
+  background: var(--surface-soft); font-size: 12.5px; line-height: 1.5;
+}
+.kb-lexicon-term { font-weight: 600; color: var(--text); flex-shrink: 0; }
+.kb-lexicon-aliases { color: var(--text-2); min-width: 0; overflow-wrap: anywhere; }
+.kb-lexicon-row .icon-btn { margin-left: auto; flex-shrink: 0; }
+.kb-lexicon-form { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
+.kb-lexicon-form .btn { align-self: flex-end; }
+.kb-lexicon-import textarea.input { resize: vertical; font-family: inherit; }
+.kb-lexicon-import-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 6px; }
+.kb-lexicon-note { font-size: 11.5px; color: var(--text-3); margin-right: auto; overflow-wrap: anywhere; }

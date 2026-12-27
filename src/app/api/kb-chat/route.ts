@@ -324,6 +324,10 @@ export async function POST(req: NextRequest) {
           const appliedWrites: AppliedProposal[] = [];
           let streamed = false;
           let streamedText = "";
+          // 思考链持久化：服务端与前端同步累积增量，随助手消息落库（刷新 / 恢复会话后仍可展开回看）。
+          let thinkingText = "";
+          let thinkingFirstAt: number | null = null;
+          let thinkingLastAt: number | null = null;
           /**
            * 完全访问模式的收尾：本轮直接写入的文件统一同步一次，写入记录落进会话，
            * 并推送 applied 事件让前端刷新知识库展示（不再出现待确认卡片）。
@@ -363,7 +367,11 @@ export async function POST(req: NextRequest) {
                   send("delta", { text });
                 },
                 onThinking: (text) => {
-                  if (text) send("thinking", { text });
+                  if (!text) return;
+                  if (thinkingFirstAt === null) thinkingFirstAt = Date.now();
+                  thinkingLastAt = Date.now();
+                  thinkingText = `${thinkingText}${text}`.slice(-30000);
+                  send("thinking", { text });
                 },
                 onTool: (event) =>
                   send("tool", {
@@ -409,7 +417,19 @@ export async function POST(req: NextRequest) {
                   : "（模型未返回文字内容）";
             }
             if (!streamed) await streamAnswer(answer);
-            appendKbChatMessage(kbId, conversationId, "assistant", answer);
+            // 脚注引用映射：仅当回答里真的写了 [^K编号] 脚注时才随消息持久化（默认引用走 [[页面#小节]] 内联，无来源块）。
+            const citedKeys = new Set([...answer.matchAll(/\[\^(K\d+)\]/g)].map((m) => m[1]));
+            const citations = result.citations.filter((c) => citedKeys.has(c.key));
+            // 思考内容与耗时也随消息持久化：刷新 / 恢复会话后仍可展开回看（对齐 ZCode Reasoning）。
+            const meta: Record<string, unknown> = {};
+            if (citations.length) meta.citations = citations;
+            if (thinkingText.trim()) {
+              meta.thinking = thinkingText.trim();
+              if (thinkingFirstAt !== null && thinkingLastAt !== null) {
+                meta.thinkingSeconds = Math.max(1, Math.round((thinkingLastAt - thinkingFirstAt) / 1000));
+              }
+            }
+            appendKbChatMessage(kbId, conversationId, "assistant", answer, Object.keys(meta).length ? meta : undefined);
             await finalizeApplied();
             send("done", {
               mode: "skill",
@@ -423,6 +443,7 @@ export async function POST(req: NextRequest) {
               permission,
               // 最终答案（已持久化）：流式增量可能是模型的中间叙述，以服务端落库文本为准覆盖显示。
               answer,
+              citations: citations.length ? citations : undefined,
             });
           } catch (err) {
             const detail = (err as Error).message || "知识库 Agent 执行失败";

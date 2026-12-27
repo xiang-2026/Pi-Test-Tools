@@ -15,6 +15,14 @@ import {
   normalizeWikiPath,
 } from "@/lib/knowledge-wiki";
 import { resolveWikiDirForWrite, syncKnowledgeBaseFromPath } from "@/lib/knowledge-sync";
+import {
+  deleteKbLexiconEntry,
+  importKbLexiconText,
+  listKbLexicon,
+  saveKbLexiconEntry,
+  type KbLexiconEntry,
+  type KbLexiconImportResult,
+} from "@/lib/kb/lexicon";
 import { getKnowledgeBase } from "@/lib/queries";
 import { ensureUploadsDir, uploadUrl } from "@/lib/uploads";
 
@@ -193,4 +201,27 @@ export async function uploadWikiImageAction(kbId: string, formData: FormData): P
     alt: file.name,
   });
   return { url, name: file.name };
+}
+
+// ---------- 同义词表（借鉴 Knowly 全局词表）：主词 + 别名同义组，问答检索查询侧扩展 ----------
+
+export async function listKbLexiconAction(kbId: string): Promise<KbLexiconEntry[]> {
+  return listKbLexicon(kbId);
+}
+
+export async function saveKbLexiconAction(kbId: string, term: string, aliases: string[]): Promise<KbLexiconEntry> {
+  const entry = saveKbLexiconEntry(kbId, term, aliases);
+  refresh(kbId);
+  return entry;
+}
+
+export async function deleteKbLexiconAction(kbId: string, id: string): Promise<void> {
+  deleteKbLexiconEntry(kbId, id);
+  refresh(kbId);
+}
+
+export async function importKbLexiconAction(kbId: string, text: string): Promise<KbLexiconImportResult> {
+  const result = importKbLexiconText(kbId, text);
+  refresh(kbId);
+  return result;
 }

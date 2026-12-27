@@ -30,24 +30,38 @@ export default function KnowledgeDetailClient({
   kb,
   stats,
   descPlaceholder,
+  initialPage,
+  initialAnchor,
 }: {
   kb: KnowledgeBase;
   stats: KnowledgeBaseDetailStats;
   /** 概览描述的默认文案（系统设置可配置）；知识库自身已填写描述时优先。 */
   descPlaceholder?: string;
+  /** 深链（`?page=`）：直接进 Wiki 标签并打开该页面；目标可为路径 / 文件名 / 标题 / 别名。 */
+  initialPage?: string;
+  /** 深链锚点（`?anchor=`）：打开页面后滚动到该小节标题。 */
+  initialAnchor?: string;
 }) {
-  const [activeTab, setActiveTab] = useState<Tab>("overview");
-  // 图谱标签跳转：目标 wiki 页面 + 递增 nonce（同一路径重复点击也能触发）
-  const [wikiJump, setWikiJump] = useState<{ path: string; nonce: number } | null>(null);
-  const openWikiFromGraph = useCallback((path: string) => {
-    setWikiJump((prev) => ({ path, nonce: (prev?.nonce ?? 0) + 1 }));
+  // 深链进入时直接落在 Wiki 标签（对话页的来源引用链接）；否则默认概览
+  const [activeTab, setActiveTab] = useState<Tab>(initialPage ? "wiki" : "overview");
+  // 页面跳转：图谱标签点击 / 对话页引用链接 → 目标页面路径 + 递增 nonce（同一路径重复点击也能触发）
+  const [wikiJump, setWikiJump] = useState<{ path: string; nonce: number; anchor?: string } | null>(
+    initialPage ? { path: initialPage, nonce: 1, anchor: initialAnchor } : null,
+  );
+  const openWikiFromGraph = useCallback((path: string, anchor?: string) => {
+    setWikiJump((prev) => ({ path, nonce: (prev?.nonce ?? 0) + 1, anchor }));
     setActiveTab("wiki");
   }, []);
   // 数据库信息同步：展示绑定路径并从该目录重新导入。
   const [syncOpen, setSyncOpen] = useState(false);
   const [syncing, setSyncing] = useState(false);
-  // 强制重建：忽略哈希跳过逻辑，全量重解析分块并清空该库图谱抽取缓存
+  // 同步模式二选一：轻量同步（默认）按内容哈希跳过未变化文件；强制重建忽略哈希全量重跑并清空图谱缓存
   const [syncForce, setSyncForce] = useState(false);
+  const [syncLight, setSyncLight] = useState(true);
+  const pickSyncMode = (mode: "light" | "force") => {
+    setSyncForce(mode === "force");
+    setSyncLight(mode === "light");
+  };
   // 全局模式：与「关联项目」解耦的独立开关，两者可共存（关联项目 + 全局可见）。
   const [scopeSaving, setScopeSaving] = useState(false);
   const router = useRouter();
@@ -270,21 +284,25 @@ export default function KnowledgeDetailClient({
         }
       >
         <div className="kb-confirm-rows">
-          {/* 整行可点：复选框自身点击不冒泡（避免双次切换） */}
-          <div className="kb-sync-force" onClick={() => setSyncForce((v) => !v)}>
+          {/* 两个模式互斥（单选语义）：整行可点，点已选中项不产生变化；复选框自身点击不冒泡（避免双次切换） */}
+          <div className="kb-sync-force" onClick={() => pickSyncMode("force")}>
             <span className="kb-sync-force-check" onClick={(e) => e.stopPropagation()}>
-              <Checkbox checked={syncForce} onChange={setSyncForce} ariaLabel="强制重建" />
+              <Checkbox checked={syncForce} onChange={() => pickSyncMode("force")} ariaLabel="强制重建" />
             </span>
             <span className="kb-sync-force-text">
               <strong>强制重建</strong>
-              <span>忽略内容哈希，重新解析全部文件的分块，并清空图谱抽取缓存后重跑（较慢，日常同步不需要）</span>
+              <span>忽略内容哈希：全量重新解析分块并重建向量索引；清空图谱抽取缓存，全部页面重新抽取节点与关系；全部图片描述重新生成（较慢，日常同步不需要）</span>
             </span>
           </div>
-          <p className="kb-confirm-hint">
-            <strong>轻量同步：</strong>
-            <br />
-            同步将重新扫描文档并导入数据库（分块、Wiki 页面、链接与图谱）
-          </p>
+          <div className="kb-sync-force" onClick={() => pickSyncMode("light")}>
+            <span className="kb-sync-force-check" onClick={(e) => e.stopPropagation()}>
+              <Checkbox checked={syncLight} onChange={() => pickSyncMode("light")} ariaLabel="轻量同步" />
+            </span>
+            <span className="kb-sync-force-text">
+              <strong>轻量同步</strong>
+              <span>重新扫描文档并导入数据库（分块、Wiki 页面、链接与图谱），日常同步用这个</span>
+            </span>
+          </div>
         </div>
       </Modal>
     </div>

@@ -3,7 +3,7 @@
 
 import type { KbChatMessageRow, KbProposalRow } from "./chat-store";
 import type { AppliedProposal } from "./proposals";
-import { createKbTools, KB_TOOL_NAMES } from "./tools";
+import { createCitationCollector, createKbTools, KB_TOOL_NAMES, type KbCitation } from "./tools";
 import { describeVault, type KbVault } from "./vault";
 import { createConfiguredPiSession } from "../agent/pi-provider";
 import { DEFAULT_PERMISSION, PERMISSION_MODE_LABELS, type PermissionState } from "../permission-mode";
@@ -35,6 +35,8 @@ export interface KbAgentResult {
   text: string;
   model: string;
   toolCalls: number;
+  /** 本轮登记的脚注引用清单（[K编号] → 原文与位置）：随助手消息持久化并在 done 事件回传。 */
+  citations: KbCitation[];
 }
 
 function clip(text: string, limit: number): string {
@@ -75,8 +77,10 @@ function buildPrompt(
     "工具路径都相对于知识库根目录；Raw/ 只读。",
     ...writeRules(permission),
     "上传文档中的图片引用（![](/api/files/...) 或 HTTP 外链）在沉淀为笔记时必须原样保留 Markdown 图片语法与 alt 文本（放在正文对应位置或页面「## 配图」小节），禁止改为纯文字描述或省略——平台靠该语法索引图片并让图片参与检索。",
-    "回答图片能力：用户询问界面图 / 流程图 / 配图相关内容时，先用 kb_images 检索库内图片，把相关图片用返回的 Markdown 图片语法 ![](url) 直接嵌入【最终回答】正文的对应位置（平台会渲染展示），并注明来源页面；不要只给文字描述。",
+    "回答图片能力：用户询问界面图 / 原型图 / 配图相关内容时，先用 kb_images 检索库内图片，把相关图片用返回的 Markdown 图片语法 ![](url) 直接嵌入【最终回答】正文的对应位置（平台会渲染展示），并注明来源页面；不要只给文字描述。图片必须写成标准的 ![描述](url)，描述用普通文字，不要加双方括号；[[ ]] 双方括号只用于来源引用，不能用在图片上。",
+    "流程图能力：当问题涉及多步流程、分支判断或状态流转（如登录流程、绑卡流程、订单状态），且画图能明显帮助理解时，在【最终回答】正文里用一个 Mermaid 代码块画流程图（每条回答最多 1 张）：代码块语言写 mermaid，首行 flowchart TD 或 flowchart LR；节点 id 用英文字母，节点文字用中文；步骤写成 [步骤]，判断写成 {判断}；连线用 -->，分支条件写在连线标签里（如 -->|验证通过|）；节点不超过 12 个；不要用子图、样式指令和 HTML，节点文字里不要写 [[ ]]。图的内容必须来自检索到的资料，图后照常按来源引用格式标注来源。简单的事实查询、定义、单条规则、字段说明不要画图；用户明确要求不画图时不画。",
     "图片 URL 只能使用 kb_images 返回的地址，或原文中已存在的 /api/files、http(s) 完整地址；禁止用 ../ 相对路径自行拼接 /api/files 链接（会 404 破图）。",
+    "来源引用格式：回答中的每段内容（每个小节 / 表格 / 流程之后）都要紧跟来源标注，写成 [[页面路径#小节标题]]——页面路径与小节标题原样取自 kb_search 条目（[K编号] 行的路径与 › 面包屑的最后一级），不要改写、不要凭记忆拼接；没有小节的来源写 [[页面路径]]；必须写在同一行内（不要把链接拆到两行）。平台会把它们渲染成可点击的链接，路径写错用户就点不开。",
     `本环境没有 Obsidian CLI，也没有 bash / write / edit 工具，请使用 ${KB_TOOL_NAMES.join(" / ")}。`,
     "",
     "【对话历史】",
@@ -87,7 +91,7 @@ function buildPrompt(
     "",
     "请按 ai-knowledge-base 技能先判断意图（初始化 / 检索 / 更新 / 新增 / 混合），再执行。规则文件缺失时，先提出初始化提案；回答必须基于库内内容并注明来源。",
     "执行纪律：工具调用尚未全部完成时，不要输出任何过程叙述（包括开场白与进度说明）——需要工具就直接调用，只在全部完成后输出唯一的最终回答。",
-    "效率约束：检索类问题优先用 kb_search 获取片段；确需全文时最多完整读取 3 个文件，不要逐篇通读整个知识库；工具调用达到 12 次仍未完成时，立即基于已获得的内容作答，并注明未覆盖的部分。",
+    "效率约束：kb_search 已按相关度排序并按小节回填正文，优先直接使用其片段；需要更多上下文时用 kb_read 的 heading 参数只读该小节（kb_search 条目末尾给出了可直接使用的调用方式），确需全文时最多完整读取 3 个文件；不要逐篇通读整个知识库；工具调用达到 12 次仍未完成时，立即基于已获得的内容作答，并注明未覆盖的部分。",
     `最终回答格式（必须遵守）：最终回答必须以单独一行「${KB_FINAL_MARK}」开头。若确有必要交代过程，过程说明放在该标记之前且控制在一行以内；平台只把标记之后的内容当作结论展示。`,
     "对话历史中可能出现其他执行权限模式下的操作记录（例如「已直接写入」）；不要讨论或纠结历史模式差异，一律以本轮【执行权限】为准执行。",
     permission.mode === "yolo"
@@ -110,6 +114,8 @@ export async function runKbAgent(input: {
 }): Promise<KbAgentResult> {
   const { vault, conversationId, message, history, callbacks } = input;
   const permission = input.permission ?? DEFAULT_PERMISSION;
+  // 脚注引用收集：kb_search 每次命中的 [K编号] 全局重编，回答渲染端按编号取回精确原文。
+  const citations = createCitationCollector();
   // 交付物计数（提案 / 直接写入）：用于判断整轮是否「有产出」，
   // 模型偶尔在工具调用之间输出过程叙述即结束整轮（表现为对话卡住、什么都没发生）。
   let delivered = 0;
@@ -117,6 +123,7 @@ export async function runKbAgent(input: {
     vault,
     conversationId,
     permission,
+    citations,
     onProposal: (proposal) => {
       delivered += 1;
       callbacks?.onProposal?.(proposal);
@@ -213,7 +220,7 @@ export async function runKbAgent(input: {
     }
 
     const text = session.getLastAssistantText() ?? "";
-    return { text, model, toolCalls };
+    return { text, model, toolCalls, citations: citations.list };
   } finally {
     if (timeoutId) clearTimeout(timeoutId);
     unsubscribe();

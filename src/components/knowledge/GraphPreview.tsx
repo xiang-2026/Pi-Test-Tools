@@ -16,6 +16,10 @@ export interface GraphViewNode {
   name: string;
   type: string;
   wikiPath?: string | null;
+  /** 一句话描述（HUD 第二行）。 */
+  description?: string | null;
+  /** 锚点小节标题（与 wikiPath 同页时有效）：点击标签定位正文。 */
+  anchorTitle?: string | null;
 }
 
 export interface GraphViewEdge {
@@ -23,6 +27,8 @@ export interface GraphViewEdge {
   from: string;
   to: string;
   relation: string;
+  /** 原文短句证据（选中节点时在 HUD 展示）。 */
+  evidence?: string | null;
 }
 
 export interface GraphViewData {
@@ -129,6 +135,8 @@ const FLOW_FADE_MS = 450;
 const STORAGE_KEY = "kb-graph-view-settings";
 
 interface GraphSettings {
+  /** 布局模式：自适应（按节点规模自动选档）/ 手动（用户滑杆值） */
+  auto: boolean;
   /** 主题：浅色（默认，对齐 lucian 浅色卡片美学）/ 深色（深空） */
   theme: GraphThemeName;
   /** 中心引力 0~1 */
@@ -144,6 +152,7 @@ interface GraphSettings {
 }
 
 const DEFAULT_SETTINGS: GraphSettings = {
+  auto: true,
   theme: "light",
   center: 0.06,
   repel: 1,
@@ -153,12 +162,36 @@ const DEFAULT_SETTINGS: GraphSettings = {
   textFade: 1.05,
 };
 
+type GraphSizeTier = "small" | "mid" | "large";
+
+/** 规模档位：≤60 小图（舒展、标签常显）、61~120 中图、>120 大图（紧凑、放大才浮现标签）。 */
+function tierFor(n: number): GraphSizeTier {
+  return n <= 60 ? "small" : n <= 120 ? "mid" : "large";
+}
+
+/** 自适应档位参数：以实测观感校准——标签常显（textFade 低）、中强中心引力聚拢、低排斥保持簇状。 */
+const ADAPTIVE_TIERS: Record<GraphSizeTier, Pick<GraphSettings, "center" | "repel" | "linkForce" | "linkDistance" | "textFade">> = {
+  small: { center: 0.22, repel: 0.45, linkForce: 1, linkDistance: 120, textFade: 0.4 },
+  mid: { center: 0.25, repel: 0.4, linkForce: 1, linkDistance: 115, textFade: 0.45 },
+  large: { center: 0.28, repel: 0.35, linkForce: 1, linkDistance: 110, textFade: 0.5 },
+};
+
+/** 节点半径按规模收缩：大图同半径会连成一片。 */
+const RADIUS_SCALE: Record<GraphSizeTier, number> = { small: 1, mid: 0.85, large: 0.75 };
+
+/** 自适应开启时按节点数覆盖力参数；手动模式原样返回。 */
+function effectiveSettings(s: GraphSettings, nodeCount: number): GraphSettings {
+  if (!s.auto) return s;
+  return { ...s, ...ADAPTIVE_TIERS[tierFor(nodeCount)] };
+}
+
 function loadSettings(): GraphSettings {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return DEFAULT_SETTINGS;
     const parsed = JSON.parse(raw) as Partial<GraphSettings>;
     return {
+      auto: parsed.auto !== false,
       theme: parsed.theme === "dark" ? "dark" : "light",
       center: clampNumber(parsed.center, 0, 1, DEFAULT_SETTINGS.center),
       repel: clampNumber(parsed.repel, 0, 2, DEFAULT_SETTINGS.repel),
@@ -210,6 +243,10 @@ interface SimNode {
   type: string;
   color: string;
   wikiPath: string | null;
+  /** 锚点小节标题（与 wikiPath 同页时有效）：点击标签定位正文 */
+  anchorTitle?: string | null;
+  /** 一句话描述（HUD 第二行） */
+  description?: string | null;
   x: number;
   y: number;
   vx: number;
@@ -222,6 +259,9 @@ interface SimEdge {
   id: string;
   from: number;
   to: number;
+  /** 原文短句证据（选中节点 HUD 展示） */
+  evidence?: string | null;
+  relation: string;
 }
 
 /** 单步速度上限（世界像素/帧）：抑制初始排斥造成的节点甩飞 */
@@ -298,15 +338,18 @@ export default function GraphPreview({
   onOpenWiki,
 }: {
   data: GraphViewData;
-  /** 点击可跳转节点的标签文案时回调（参数为 wiki 页面路径） */
-  onOpenWiki?: (path: string) => void;
+  /** 点击可跳转节点的标签文案时回调：路径 + 锚点小节标题（有则定位到该小节） */
+  onOpenWiki?: (path: string, anchor?: string) => void;
 }) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settings, setSettings] = useState<GraphSettings>(DEFAULT_SETTINGS);
+  // 有效参数 = 自适应档位（按节点数）或手动滑杆值；物理与 UI 都消费这份
+  const nodeCount = data.nodes.length;
+  const effective = useMemo(() => effectiveSettings(settings, nodeCount), [settings, nodeCount]);
   const settingsRef = useRef(settings);
-  settingsRef.current = settings;
+  settingsRef.current = effective;
   const [scalePct, setScalePct] = useState(100);
 
   // 图例过滤：点击类型隐藏/显示对应节点（模拟与缓存不变，仅渲染与命中检测跳过）
@@ -418,17 +461,26 @@ export default function GraphPreview({
         type: node.type,
         color: TYPE_COLORS[node.type] ?? FALLBACK_COLOR,
         wikiPath: node.wikiPath ?? null,
+        anchorTitle: node.anchorTitle ?? null,
+        description: node.description ?? null,
         x: Math.cos(angle) * radius + (Math.random() - 0.5) * 40,
         y: Math.sin(angle) * radius + (Math.random() - 0.5) * 40,
         vx: 0,
         vy: 0,
         deg,
-        r: 4 + Math.sqrt(deg) * 3,
+        // 大图节点半径按档位收缩，避免密集图连成一片
+        r: (4 + Math.sqrt(deg) * 3) * RADIUS_SCALE[tierFor(data.nodes.length)],
       };
     });
     const indexById = new Map(nodes.map((node, i) => [node.id, i]));
     const edges: SimEdge[] = data.edges
-      .map((edge) => ({ id: edge.id, from: indexById.get(edge.from) ?? -1, to: indexById.get(edge.to) ?? -1 }))
+      .map((edge) => ({
+        id: edge.id,
+        from: indexById.get(edge.from) ?? -1,
+        to: indexById.get(edge.to) ?? -1,
+        relation: edge.relation,
+        evidence: edge.evidence ?? null,
+      }))
       .filter((edge) => edge.from >= 0 && edge.to >= 0);
     const neighbors: Set<number>[] = nodes.map(() => new Set<number>());
     for (const edge of edges) {
@@ -459,10 +511,12 @@ export default function GraphPreview({
     introOrderRef.current = order;
     // 布局预跑：同步迭代到收敛后再播入场动画——气泡在稳定位置上冒出，
     // 避免「边冒泡边被排斥力甩动」的乱跳感（对齐 Obsidian 图谱的生长观感）。
-    // 420 次迭代 ≈ 7 秒实时模拟（168 节点规模耗时约 20~50ms，一次性可接受）。
-    const settleCfg = loadSettings();
+    // 420 次迭代 ≈ 7 秒实时模拟（168 节点规模耗时约 20~50ms，一次性可接受）；
+    // 预跑消费「有效参数」——自适应档位同样作用于初始收敛，超大图减少迭代控制一次性开销。
+    const settleCfg = effectiveSettings(loadSettings(), nodes.length);
     let settleAlpha = 1;
-    for (let k = 0; k < 420; k++) {
+    const settleIterations = nodes.length > 300 ? 320 : 420;
+    for (let k = 0; k < settleIterations; k++) {
       stepPhysics(nodes, edges, settleCfg, settleAlpha, -1);
       settleAlpha = Math.max(0.02, settleAlpha * 0.992);
     }
@@ -848,11 +902,30 @@ export default function GraphPreview({
       if (hudIndex >= 0) {
         const node = nodes[hudIndex];
         ctx.font = "12px Inter, -apple-system, 'PingFang SC', sans-serif";
-        const text = `${node.name} · ${node.type} · ${node.deg} 条关系${hudIndex === selectedRef.current ? " · 已选中" : ""}${node.wikiPath ? " · 点击标签打开 Wiki" : ""}`;
-        const w = ctx.measureText(text).width + 44;
+        // 多行 HUD：基本信息 + 描述 + 选中节点的关系原文证据（可核对）
+        const lines = [
+          `${node.name} · ${node.type} · ${node.deg} 条关系${hudIndex === selectedRef.current ? " · 已选中" : ""}${node.wikiPath ? " · 点击标签打开 Wiki" : ""}`,
+        ];
+        if (node.description) {
+          const d = node.description;
+          lines.push(d.length > 56 ? `${d.slice(0, 56)}…` : d);
+        }
+        if (hudIndex === selectedRef.current) {
+          let shown = 0;
+          for (const edge of edges) {
+            if (shown >= 3) break;
+            if (edge.from !== hudIndex && edge.to !== hudIndex) continue;
+            const other = nodes[edge.from === hudIndex ? edge.to : edge.from];
+            const evidence = edge.evidence ? `：${edge.evidence.length > 42 ? `${edge.evidence.slice(0, 42)}…` : edge.evidence}` : "";
+            lines.push(`${edge.relation} → ${other.name}${evidence}`);
+            shown += 1;
+          }
+        }
+        const w = Math.max(...lines.map((t) => ctx.measureText(t).width)) + 44;
         const hudY = maximizedRef.current ? 52 : 12;
+        const hudH = lines.length * 18 + 12;
         ctx.beginPath();
-        ctx.roundRect(12, hudY, w, 30, 9);
+        ctx.roundRect(12, hudY, w, hudH, 9);
         ctx.fillStyle = th.hudBg;
         ctx.fill();
         ctx.strokeStyle = th.hudBorder;
@@ -864,7 +937,7 @@ export default function GraphPreview({
         ctx.fill();
         ctx.fillStyle = th.hudText;
         ctx.textBaseline = "middle";
-        ctx.fillText(text, 36, hudY + 15);
+        lines.forEach((text, idx) => ctx.fillText(text, 36, hudY + 15 + idx * 18));
       }
     };
 
@@ -993,7 +1066,7 @@ export default function GraphPreview({
         const labelNode = labelHit >= 0 ? simRef.current.nodes[labelHit] : null;
         if (labelNode?.wikiPath && onOpenWiki) {
           selectedRef.current = -1;
-          onOpenWiki(labelNode.wikiPath);
+          onOpenWiki(labelNode.wikiPath, labelNode.anchorTitle ?? undefined);
         } else if (labelHit >= 0) {
           selectedRef.current = selectedRef.current === labelHit ? -1 : labelHit;
         } else {
@@ -1031,7 +1104,9 @@ export default function GraphPreview({
     return () => canvas.removeEventListener("wheel", onWheel);
   }, []);
 
-  const resetView = () => {
+  /** 重放入场动画：复位气泡时间线（节点按 BFS 顺序重新冒泡）+ 视野适配 + 轻微重排能量。 */
+  const replayEntrance = () => {
+    introRef.current = performance.now();
     fitView();
     alphaRef.current = 0.4;
   };
@@ -1084,11 +1159,11 @@ export default function GraphPreview({
           onMouseLeave={() => {
             if (dragRef.current.mode === "none") hoveredRef.current = -1;
           }}
-          onDoubleClick={resetView}
+          onDoubleClick={replayEntrance}
         />
         {maximized && <div className="kg-max-title">知识库图谱</div>}
         <div className="kg-toolbar">
-          <button type="button" className="kg-tool-btn" title="重置视图（双击画布同效）" aria-label="重置视图" onClick={resetView}>
+          <button type="button" className="kg-tool-btn" title="重放加载（气泡入场，双击画布同效）" aria-label="重放加载" onClick={replayEntrance}>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="M3 12a9 9 0 1 0 3-6.7" />
               <path d="M3 4v5h5" />
@@ -1140,13 +1215,35 @@ export default function GraphPreview({
           <div className="kg-settings" role="group" aria-label="图谱设置">
             <div className="kg-settings-title">图谱设置</div>
             <div className="kg-settings-row">
+              <span>布局</span>
+              <div className="kg-seg" role="group" aria-label="参数适配模式">
+                <button
+                  type="button"
+                  className={`kg-seg-btn${settings.auto ? " on" : ""}`}
+                  aria-pressed={settings.auto}
+                  title="按节点规模自动选择力参数与标签阈值"
+                  onClick={() => updateSettings({ auto: true })}
+                >
+                  自适应
+                </button>
+                <button
+                  type="button"
+                  className={`kg-seg-btn${!settings.auto ? " on" : ""}`}
+                  aria-pressed={!settings.auto}
+                  onClick={() => updateSettings({ auto: false })}
+                >
+                  手动
+                </button>
+              </div>
+            </div>
+            <div className="kg-settings-row">
               <span>主题</span>
               <div className="kg-seg" role="group" aria-label="图谱主题">
                 <button
                   type="button"
                   className={`kg-seg-btn${settings.theme === "light" ? " on" : ""}`}
                   aria-pressed={settings.theme === "light"}
-                  onClick={() => updateSettings({ theme: "light" })}
+                  onClick={() => updateSettings({ theme: "light", auto: false })}
                 >
                   浅色
                 </button>
@@ -1154,7 +1251,7 @@ export default function GraphPreview({
                   type="button"
                   className={`kg-seg-btn${settings.theme === "dark" ? " on" : ""}`}
                   aria-pressed={settings.theme === "dark"}
-                  onClick={() => updateSettings({ theme: "dark" })}
+                  onClick={() => updateSettings({ theme: "dark", auto: false })}
                 >
                   深色
                 </button>
@@ -1162,23 +1259,23 @@ export default function GraphPreview({
             </div>
             <label className="kg-settings-row">
               <span>中心引力</span>
-              <input type="range" min={0} max={1} step={0.02} value={settings.center} onChange={(e) => updateSettings({ center: Number(e.target.value) })} />
+              <input type="range" min={0} max={1} step={0.02} value={effective.center} onChange={(e) => updateSettings({ center: Number(e.target.value), auto: false })} />
             </label>
             <label className="kg-settings-row">
               <span>排斥力</span>
-              <input type="range" min={0} max={2} step={0.05} value={settings.repel} onChange={(e) => updateSettings({ repel: Number(e.target.value) })} />
+              <input type="range" min={0} max={2} step={0.05} value={effective.repel} onChange={(e) => updateSettings({ repel: Number(e.target.value), auto: false })} />
             </label>
             <label className="kg-settings-row">
               <span>链接力</span>
-              <input type="range" min={0} max={2} step={0.05} value={settings.linkForce} onChange={(e) => updateSettings({ linkForce: Number(e.target.value) })} />
+              <input type="range" min={0} max={2} step={0.05} value={effective.linkForce} onChange={(e) => updateSettings({ linkForce: Number(e.target.value), auto: false })} />
             </label>
             <label className="kg-settings-row">
               <span>链接距离</span>
-              <input type="range" min={40} max={240} step={5} value={settings.linkDistance} onChange={(e) => updateSettings({ linkDistance: Number(e.target.value) })} />
+              <input type="range" min={40} max={240} step={5} value={effective.linkDistance} onChange={(e) => updateSettings({ linkDistance: Number(e.target.value), auto: false })} />
             </label>
             <label className="kg-settings-row">
               <span>文字淡出</span>
-              <input type="range" min={0.2} max={2} step={0.05} value={settings.textFade} onChange={(e) => updateSettings({ textFade: Number(e.target.value) })} />
+              <input type="range" min={0.2} max={2} step={0.05} value={effective.textFade} onChange={(e) => updateSettings({ textFade: Number(e.target.value), auto: false })} />
             </label>
           </div>
         )}

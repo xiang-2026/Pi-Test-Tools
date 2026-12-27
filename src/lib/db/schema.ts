@@ -187,6 +187,8 @@ CREATE TABLE IF NOT EXISTS kg_nodes (
   description TEXT,
   aliases_json TEXT,
   source_refs_json TEXT,
+  anchor_path TEXT,
+  anchor_title TEXT,
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
   UNIQUE(kb_id, normalized_name)
 );
@@ -325,6 +327,17 @@ CREATE TABLE IF NOT EXISTS kb_conversations (
   updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
+-- 知识库级同义词表（借鉴 Knowly 全局词表）：主词 + 别名构成同义组，查询侧扩展召回，不需要重建索引。
+CREATE TABLE IF NOT EXISTS kb_lexicon (
+  id TEXT PRIMARY KEY,
+  kb_id TEXT NOT NULL,
+  term TEXT NOT NULL,
+  aliases_json TEXT NOT NULL DEFAULT '[]',
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(kb_id, term)
+);
+CREATE INDEX IF NOT EXISTS idx_kb_lexicon_kb ON kb_lexicon(kb_id, term);
+
 -- 知识库问答（ai-knowledge-base 技能）的对话消息：按会话持久化，刷新后可恢复。
 CREATE TABLE IF NOT EXISTS kb_chat_messages (
   id TEXT PRIMARY KEY,
@@ -423,6 +436,17 @@ export function migrationsSql(hasColumn: (table: string, column: string) => bool
   // 知识库来源目录：选择本地目录后内容是复制进项目存储区的，原目录仅用于「再次选择时去重」。
   if (!hasColumn("knowledge_bases", "source_path")) {
     stmts.push("ALTER TABLE knowledge_bases ADD COLUMN source_path TEXT");
+  }
+  // 知识库问答的脚注引用映射（[K编号] → 原文与位置）：随助手消息持久化，刷新 / 恢复会话后仍可核对原文。
+  if (!hasColumn("kb_chat_messages", "meta_json")) {
+    stmts.push("ALTER TABLE kb_chat_messages ADD COLUMN meta_json TEXT");
+  }
+  // 图谱节点 → 正文锚点定位（Knowly passage graph 对齐）：实体所在来源页与小节标题。
+  if (!hasColumn("kg_nodes", "anchor_path")) {
+    stmts.push("ALTER TABLE kg_nodes ADD COLUMN anchor_path TEXT");
+  }
+  if (!hasColumn("kg_nodes", "anchor_title")) {
+    stmts.push("ALTER TABLE kg_nodes ADD COLUMN anchor_title TEXT");
   }
   // 全局模式：与「关联项目」解耦的独立开关。历史数据按原口径回填（未关联项目即全局）。
   if (!hasColumn("knowledge_bases", "is_global")) {

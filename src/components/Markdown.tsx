@@ -1,5 +1,6 @@
 import { parseMarkdown, slug } from "@/lib/markdown";
 import NavIcon from "@/components/layout/NavIcon";
+import MermaidDiagram from "@/components/ui/MermaidDiagram";
 
 /** 图片地址白名单：仅允许站内路径与 http(s) / data:image，避免文档内容注入脚本协议。 */
 function safeImageSrc(src: string): string | null {
@@ -9,30 +10,63 @@ function safeImageSrc(src: string): string | null {
   return null;
 }
 
-/** Obsidian wikilink 语法 → Markdown 链接：[[p]] / [[p|别名]] / [[p#标题]] / ![[文件]]。 */
-function preprocessWikiSyntax(source: string): string {
-  return source
-    .replace(/!\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|([^\]]+))?\]\]/g, (_m, file, alt) => `![${alt || file}](wikifile://${encodeURIComponent(file)})`)
-    .replace(/\[\[([^\]|#]+)(?:#([^\]|]+))?(?:\|([^\]]+))?\]\]/g, (_m, target, anchor, alias) =>
-      `[${alias || target}](wiki://${encodeURIComponent(`${target}${anchor ? `#${anchor}` : ""}`)})`,
+/** 单行内的 Obsidian wikilink 语法 → Markdown 链接：[[p]] / [[p|别名]] / [[p#标题]] / ![[文件]]。 */
+function convertWikiLine(line: string): string {
+  return line
+    // 模型偶尔把嵌入语法和图片语法拼成 ![[描述]](url)：归一为标准图片写法。
+    // 仅限站内路径 / http(s) 地址，避免吞掉后面恰好跟括号的普通嵌入（如 ![[logo]](左上角)）。
+    .replace(
+      /!\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|([^\]]+))?\]\]\(((?:\/(?!\/)|https?:\/\/)[^)\s]+)\)/g,
+      (_m, alt: string, alias: string, url: string) => `![${(alias ?? alt).trim()}](${url})`,
     )
+    .replace(/!\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|([^\]]+))?\]\]/g, (_m, file, alt) => `![${alt || file}](wikifile://${encodeURIComponent(file)})`)
+    .replace(/\[\[([^\]|#]+)(?:#([^\]|]+))?(?:\|([^\]]+))?\]\]/g, (_m, target, anchor, alias) => {
+      // 未写别名时对齐 Obsidian：[[页面#小节]] 显示「页面#小节」，否则同页多处引用无法分辨指向
+      const label = alias || (anchor ? `${target}#${anchor}` : target);
+      return `[${label}](wiki://${encodeURIComponent(`${target}${anchor ? `#${anchor}` : ""}`)})`;
+    })
     // 行尾被截断、缺少 ]] 的 [[链接：转为「未闭合链接」，渲染时不泄露原始 [[ 文本。
-    .replace(/\[\[([^\[\]\n]+?)[ \t]*$/gm, (_m, target: string) =>
+    .replace(/\[\[([^\[\]]+?)[ \t]*$/g, (_m, target: string) =>
       `[${target.trim()}](wikipartial://${encodeURIComponent(target.trim())})`,
     );
+}
+
+/**
+ * wikilink 预处理：代码围栏内的行原样保留——代码里的 [[ ]] 不是双链
+ * （如 Mermaid 的 A[[节点]] 子程序形状，被改写后图就画不出来）。围栏规则与 parseMarkdown 一致。
+ */
+function preprocessWikiSyntax(source: string): string {
+  let fence: string | null = null;
+  return source
+    .split("\n")
+    .map((line) => {
+      const marker = /^(`{3,})(\w*)/.exec(line)?.[1];
+      if (fence) {
+        if (marker === fence && /^\s*$/.test(line.slice(fence.length))) fence = null;
+        return line;
+      }
+      if (marker) {
+        fence = marker;
+        return line;
+      }
+      return convertWikiLine(line);
+    })
+    .join("\n");
 }
 
 /** wikilink 渲染上下文：点击跳转 + 判断目标页面是否存在（未解析链接按 Obsidian 规则淡化）。 */
 interface WikiCtx {
   onWikiLink?: WikiLinkHandler;
   isUnresolved?: (target: string, alias: string) => boolean;
+  /** 来源脚注 [^K编号] 点击：由调用方按编号查引用映射并跳转（渲染层不持有映射）。 */
+  onFootnote?: (key: string) => void;
 }
 
 function inline(text: string, keyPrefix: string, ctx: WikiCtx = {}): React.ReactNode[] {
-  const { onWikiLink, isUnresolved } = ctx;
+  const { onWikiLink, isUnresolved, onFootnote } = ctx;
   const nodes: React.ReactNode[] = [];
-  // 图片模式须排在链接之前，否则 ![alt](src) 会被当作普通链接并残留前导 "!"。
-  const regex = /(!\[([^\]]*)\]\(([^)\s]+)\))|(\*\*([^*]+)\*\*)|(`([^`]+)`)|(\[([^\]]+)\]\(([^)]+)\))/g;
+  // 图片模式须排在链接之前，否则 ![alt](src) 会被当作普通链接并残留前导 "!"；脚注 [^K编号] 须在普通链接之前
+  const regex = /(!\[([^\]]*)\]\(([^)\s]+)\))|(\*\*([^*]+)\*\*)|(`([^`]+)`)|(\[\^(K\d+)\])|(\[([^\]]+)\]\(([^)]+)\))/g;
   let last = 0;
   let m: RegExpExecArray | null;
   let i = 0;
@@ -56,8 +90,22 @@ function inline(text: string, keyPrefix: string, ctx: WikiCtx = {}): React.React
     } else if (m[5] !== undefined) nodes.push(<strong key={key}>{m[5]}</strong>);
     else if (m[7] !== undefined) nodes.push(<code key={key}>{m[7]}</code>);
     else if (m[9] !== undefined) {
-      const href = m[10];
-      const alias = m[9];
+      // 来源脚注 [^K编号]：渲染为上标标记，点击由调用方解析编号并跳转 / 定位原文
+      const keyId = m[9];
+      nodes.push(
+        <sup
+          key={key}
+          className={`kb-cite-mark${onFootnote ? " clickable" : ""}`}
+          role={onFootnote ? "button" : undefined}
+          tabIndex={onFootnote ? 0 : undefined}
+          onClick={onFootnote ? () => onFootnote(keyId) : undefined}
+        >
+          {keyId}
+        </sup>,
+      );
+    } else if (m[10] !== undefined) {
+      const href = m[12];
+      const alias = m[11];
       if (href.startsWith("wikipartial://")) {
         // 未闭合链接：对齐 Obsidian 编辑态，淡色 [[ + 链接色文字；点击按前缀匹配目标页面。
         const target = decodeURIComponent(href.slice("wikipartial://".length));
@@ -85,8 +133,10 @@ function inline(text: string, keyPrefix: string, ctx: WikiCtx = {}): React.React
         const anchorIndex = raw.indexOf("#");
         const target = anchorIndex >= 0 ? raw.slice(0, anchorIndex) : raw;
         const anchor = anchorIndex >= 0 ? raw.slice(anchorIndex + 1) : "";
+        // label 为「target#anchor」说明用户没写别名：处理函数拿到的 alias 仍为空
+        const userAlias = anchor && alias === `${target}#${anchor}` ? "" : alias;
         if (onWikiLink) {
-          const unresolved = isUnresolved?.(target, alias) ?? false;
+          const unresolved = isUnresolved?.(target, userAlias) ?? false;
           nodes.push(
             <a
               key={key}
@@ -94,9 +144,9 @@ function inline(text: string, keyPrefix: string, ctx: WikiCtx = {}): React.React
               className={`md-wiki-link${unresolved ? " is-unresolved" : ""}`}
               title={unresolved ? `页面「${target}」尚未创建` : undefined}
               onClick={(event) => {
-                event.preventDefault();
-                onWikiLink(target, anchor, alias);
-              }}
+                  event.preventDefault();
+                  onWikiLink(target, anchor, userAlias);
+                }}
             >
               {alias || target}
             </a>,
@@ -201,15 +251,21 @@ export default function Markdown({
   source,
   onWikiLink,
   isUnresolved,
+  onFootnote,
+  onDiagramRegenerate,
 }: {
   source: string;
   /** 提供时，[[wikilink]] 渲染为可点击链接（跳转/定位）；否则渲染为文本。 */
   onWikiLink?: WikiLinkHandler;
   /** 判断 wikilink 目标是否不存在；为 true 时按 Obsidian 未解析链接样式淡化。 */
   isUnresolved?: (target: string, alias: string) => boolean;
+  /** 来源脚注 [^K编号] 点击：调用方按编号查引用映射后跳转 / 定位原文。 */
+  onFootnote?: (key: string) => void;
+  /** Mermaid 渲染失败时回调（源码 + 错误信息）：对话页用它把修正请求发回模型。 */
+  onDiagramRegenerate?: (source: string, error: string) => void;
 }) {
   const blocks = parseMarkdown(preprocessWikiSyntax(source));
-  const ctx: WikiCtx = { onWikiLink, isUnresolved };
+  const ctx: WikiCtx = { onWikiLink, isUnresolved, onFootnote };
   return (
     <div className="md">
       {blocks.map((block, idx) => {
@@ -231,6 +287,20 @@ export default function Markdown({
               <ul key={idx}>{block.items.map((it, i) => <li key={i}>{inline(it, `li${idx}-${i}`, ctx)}</li>)}</ul>
             );
           case "code":
+            if (block.lang === "mermaid") {
+              // 流式输出中围栏尚未闭合：先占位，闭合后再交给渲染器，避免拿半截源码反复解析
+              return block.closed ? (
+                <MermaidDiagram
+                  key={idx}
+                  source={block.text}
+                  onRegenerate={onDiagramRegenerate}
+                />
+              ) : (
+                <div key={idx} className="md-diagram md-diagram-pending" role="status">
+                  流程图生成中…
+                </div>
+              );
+            }
             return <pre key={idx}><code>{block.text}</code></pre>;
           case "quote":
             return <blockquote key={idx}>{inline(block.text, `q${idx}`, ctx)}</blockquote>;

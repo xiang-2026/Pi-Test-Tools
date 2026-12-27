@@ -4,7 +4,7 @@
 import { all, get, getDb, newId, nowIso, run } from "./db";
 import type { RetrievedKnowledge } from "./types";
 
-export const KG_PROMPT_VERSION = "v1";
+export const KG_PROMPT_VERSION = "v2"; // v2：实体增加 section 字段（所在小节标题），用于图谱 → 正文锚点定位
 export const MAX_GRAPH_PAGE_CHARS = 6000;
 export const MAX_GRAPH_ENTITIES = 20;
 export const MAX_GRAPH_RELATIONS = 30;
@@ -30,6 +30,8 @@ export interface RawGraphEntity {
   type: string;
   description?: string;
   aliases?: string[];
+  /** 实体所在小节标题（如「四、字段与约束」）：图谱节点 → 正文锚点定位。 */
+  section?: string;
 }
 
 export interface RawGraphRelation {
@@ -101,8 +103,12 @@ export interface GraphViewNode {
   id: string;
   name: string;
   type: string;
+  /** 一句话描述（悬停 HUD 展示，超长截断）。 */
+  description?: string | null;
   /** 标签跳转目标：该实体第一个真实存在的 wiki 页面路径（无 wiki 来源时为 null） */
   wikiPath: string | null;
+  /** 正文锚点小节标题：仅当锚点页与 wikiPath 同页时返回，点击标签定位到该小节。 */
+  anchorTitle?: string | null;
 }
 
 export interface GraphViewEdge {
@@ -110,6 +116,8 @@ export interface GraphViewEdge {
   from: string;
   to: string;
   relation: string;
+  /** 原文短句证据（选中节点时在 HUD 展示，可核对）。 */
+  evidence?: string | null;
 }
 
 export interface GraphViewData {
@@ -176,11 +184,13 @@ export function sanitizeExtraction(raw: unknown): GraphExtraction {
           .map((alias) => alias.trim().slice(0, 50))
           .slice(0, 10)
       : [];
+    const section = typeof obj.section === "string" && obj.section.trim() ? obj.section.trim().slice(0, 60) : "";
     byNormalized.set(normalized, {
       name: name.slice(0, 80),
       type,
       ...(description ? { description } : {}),
       ...(aliases.length ? { aliases } : {}),
+      ...(section ? { section } : {}),
     });
     if (byNormalized.size >= MAX_GRAPH_ENTITIES) break;
   }
@@ -286,6 +296,11 @@ export function rebuildKnowledgeGraph(kbId: string): { nodes: number; edges: num
     descriptions: Set<string>;
     aliases: Set<string>;
     sourceRefs: Set<string>;
+    /** 锚点：实体首次出现的小节（来源页 + 小节标题），点击节点定位正文用。 */
+    anchorFrom: string | null;
+    anchorTitle: string | null;
+    /** 锚点是否来自实体同名页（同名页的锚点与跳转目标一致，优先级更高）。 */
+    anchorOwn: boolean;
   }
   interface EdgeDraft {
     from: string;
@@ -322,12 +337,25 @@ export function rebuildKnowledgeGraph(kbId: string): { nodes: number; edges: num
           descriptions: new Set(),
           aliases: new Set(),
           sourceRefs: new Set(),
+          anchorFrom: null,
+          anchorTitle: null,
+          anchorOwn: false,
         };
         nodeDrafts.set(normalized, draft);
       }
       if (entity.type) draft.types.add(entity.type);
       if (entity.description?.trim()) draft.descriptions.add(entity.description.trim());
       for (const alias of entity.aliases ?? []) if (alias.trim()) draft.aliases.add(alias.trim());
+      // 锚点优先取实体同名页的小节（与跳转目标同页才有效）；否则记首次出现的，跨页合并后由同页校验兜底
+      if (entity.section?.trim()) {
+        const sec = entity.section.trim();
+        const ownPage = row.source_ref.includes(entity.name) || row.source_ref.replace(/\.md$/i, "").endsWith(normalized);
+        if (!draft.anchorTitle || (ownPage && !draft.anchorOwn)) {
+          draft.anchorFrom = row.source_ref;
+          draft.anchorTitle = sec;
+          draft.anchorOwn = ownPage;
+        }
+      }
       draft.sourceRefs.add(row.source_ref);
     }
     for (const relation of extraction.relations) {
@@ -368,9 +396,9 @@ export function rebuildKnowledgeGraph(kbId: string): { nodes: number; edges: num
       const aliases = [...draft.aliases].slice(0, 10);
       const sourceRefs = [...draft.sourceRefs].slice(0, 20);
       run(
-        `INSERT INTO kg_nodes (id, kb_id, project_id, name, normalized_name, type, description, aliases_json, source_refs_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [id, kbId, kb.project_id, draft.name, normalized, type, description, JSON.stringify(aliases), JSON.stringify(sourceRefs), ts],
+        `INSERT INTO kg_nodes (id, kb_id, project_id, name, normalized_name, type, description, aliases_json, source_refs_json, anchor_path, anchor_title, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [id, kbId, kb.project_id, draft.name, normalized, type, description, JSON.stringify(aliases), JSON.stringify(sourceRefs), draft.anchorFrom, draft.anchorTitle, ts],
       );
     }
     for (const draft of edgeDrafts.values()) {
@@ -428,28 +456,48 @@ export function graphViewData(kbId: string, maxNodes = 30, maxEdges = 60): Graph
     id: string;
     name: string;
     type: string | null;
+    description: string | null;
     source_refs_json: string | null;
+    anchor_path: string | null;
+    anchor_title: string | null;
   }>(
-    `SELECT id, name, type, source_refs_json FROM kg_nodes WHERE kb_id = ? ORDER BY name ASC LIMIT ?`,
+    // 截断按关系数（度）降序取 Top——与函数注释一致；按字母序截断会把枢纽节点随机砍掉
+    `SELECT n.id, n.name, n.type, n.description, n.source_refs_json, n.anchor_path, n.anchor_title,
+            (SELECT COUNT(*) FROM kg_edges e
+             WHERE e.kb_id = n.kb_id AND (e.from_id = n.id OR e.to_id = n.id)) AS deg
+     FROM kg_nodes n WHERE n.kb_id = ?
+     ORDER BY deg DESC, name ASC LIMIT ?`,
     [kbId, maxNodes],
-  ).map((node) => ({
-    id: node.id,
-    name: node.name,
-    type: node.type ?? "其他",
+  ).map((node) => {
     // 实体可能来自 wiki / 知识导入 / 历史用例，只取第一个真实存在的 wiki 页面
-    wikiPath: parseJsonArray(node.source_refs_json).find((ref) => wikiPaths.has(ref)) ?? null,
-  }));
+    const wikiPath = parseJsonArray(node.source_refs_json).find((ref) => wikiPaths.has(ref)) ?? null;
+    return {
+      id: node.id,
+      name: node.name,
+      type: node.type ?? "其他",
+      ...(node.description ? { description: node.description.slice(0, 80) } : {}),
+      wikiPath,
+      // 锚点只在它与跳转目标同页时有效（跨页合并的实体首现小节可能属于别的页面）
+      ...(wikiPath && node.anchor_path === wikiPath && node.anchor_title ? { anchorTitle: node.anchor_title } : {}),
+    };
+  });
   const nodeIds = new Set(nodes.map((node) => node.id));
 
-  const edgeRows = all<{ id: string; from_id: string; to_id: string; relation: string }>(
-    `SELECT id, from_id, to_id, relation FROM kg_edges
+  const edgeRows = all<{ id: string; from_id: string; to_id: string; relation: string; evidence: string | null }>(
+    `SELECT id, from_id, to_id, relation, evidence FROM kg_edges
      WHERE kb_id = ? ORDER BY weight DESC, id ASC LIMIT ?`,
     [kbId, maxEdges * 3],
   );
   const edges = edgeRows
     .filter((edge) => nodeIds.has(edge.from_id) && nodeIds.has(edge.to_id))
     .slice(0, maxEdges)
-    .map((edge) => ({ id: edge.id, from: edge.from_id, to: edge.to_id, relation: edge.relation }));
+    .map((edge) => ({
+      id: edge.id,
+      from: edge.from_id,
+      to: edge.to_id,
+      relation: edge.relation,
+      ...(edge.evidence ? { evidence: edge.evidence } : {}),
+    }));
 
   const stats = knowledgeGraphStats(kbId);
   return {
@@ -459,6 +507,24 @@ export function graphViewData(kbId: string, maxNodes = 30, maxEdges = 60): Graph
     totalNodes: stats.nodes,
     totalEdges: stats.edges,
   };
+}
+
+/** 把节点/边行装配成按节点索引的图（节点 → 邻接边），供实体匹配与 1 跳展开使用。 */
+function assembleGraph(nodes: GraphNodeRow[], edges: GraphEdgeRow[]): ProjectGraph {
+  const nodeById = new Map(nodes.map((node) => [node.id, node]));
+  const edgesByNode = new Map<string, GraphEdgeRow[]>();
+  const kbNames = new Map<string, string>();
+  for (const node of nodes) {
+    if (node.kb_name) kbNames.set(node.kb_id, node.kb_name);
+  }
+  for (const edge of edges) {
+    for (const nodeId of [edge.from_id, edge.to_id]) {
+      const list = edgesByNode.get(nodeId);
+      if (list) list.push(edge);
+      else edgesByNode.set(nodeId, [edge]);
+    }
+  }
+  return { nodes, edges, nodeById, edgesByNode, kbNames };
 }
 
 /** 加载项目可见的图谱（关联到该项目的知识库 + 开启全局模式的知识库）。 */
@@ -478,21 +544,26 @@ export function loadProjectGraph(projectId: string): ProjectGraph {
      WHERE b.project_id = ? OR b.is_global = 1`,
     [projectId],
   );
+  return assembleGraph(nodes, edges);
+}
 
-  const nodeById = new Map(nodes.map((node) => [node.id, node]));
-  const edgesByNode = new Map<string, GraphEdgeRow[]>();
-  const kbNames = new Map<string, string>();
-  for (const node of nodes) {
-    if (node.kb_name) kbNames.set(node.kb_id, node.kb_name);
-  }
-  for (const edge of edges) {
-    for (const nodeId of [edge.from_id, edge.to_id]) {
-      const list = edgesByNode.get(nodeId);
-      if (list) list.push(edge);
-      else edgesByNode.set(nodeId, [edge]);
-    }
-  }
-  return { nodes, edges, nodeById, edgesByNode, kbNames };
+/** 加载单个知识库的图谱（知识库问答 Agent 只服务一个库，按 kb_id 取而不走项目可见性）。 */
+export function loadKbGraph(kbId: string): ProjectGraph {
+  const nodes = all<GraphNodeRow>(
+    `SELECT n.id, n.kb_id, n.project_id, n.name, n.normalized_name, n.type, n.description,
+            n.aliases_json, n.source_refs_json, b.name AS kb_name
+     FROM kg_nodes n
+     JOIN knowledge_bases b ON b.id = n.kb_id
+     WHERE n.kb_id = ?`,
+    [kbId],
+  );
+  const edges = all<GraphEdgeRow>(
+    `SELECT e.id, e.kb_id, e.project_id, e.from_id, e.to_id, e.relation, e.evidence, e.weight, e.source_ref
+     FROM kg_edges e
+     WHERE e.kb_id = ?`,
+    [kbId],
+  );
+  return assembleGraph(nodes, edges);
 }
 
 function matchSeeds(graph: ProjectGraph, query: string, limit: number): Array<{ node: GraphNodeRow; score: number }> {

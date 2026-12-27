@@ -13,6 +13,8 @@ import { buildKbIndex, buildKbRules } from "./scaffold";
 import { createKbProposal, type KbProposalRow } from "./chat-store";
 import { applyKbProposalNow, type AppliedProposal } from "./proposals";
 import { listImages } from "../knowledge-images";
+import { searchKbImages, searchKnowledgeBase, type KbSearchHit } from "../knowledge";
+import { extractMarkdownSection } from "../knowledge-wiki";
 import {
   KB_INDEX_FILE,
   KB_META_FILES,
@@ -49,6 +51,58 @@ export interface KbToolSession {
   onProposalError?: (failure: { path: string; mode: string; reason: string }) => void;
   /** 完全访问模式下提案已直接写入（尚未同步，由调用方在本轮结束后统一同步）。 */
   onApplied?: (applied: AppliedProposal) => void;
+  /** 脚注引用收集（借鉴 Knowly 段落块编号）：[K编号] 在本轮回答内全局唯一，编号 → 原文可核对。 */
+  citations?: KbCitationCollector;
+}
+
+/** 一条可核对的引用：编号 + 位置 + 喂给模型的精确原文（渲染端按编号取回，不靠模型转述）。 */
+export interface KbCitation {
+  n: number;
+  key: string;
+  kind: string;
+  path: string;
+  title?: string;
+  headingPath: string[];
+  text: string;
+}
+
+export interface KbCitationCollector {
+  list: KbCitation[];
+  /** 登记 kb_search 命中：把 key 重编为本轮全局唯一的 K 编号（多次检索不再重复 K1…），非图谱条目进清单。 */
+  register(hits: KbSearchHit[]): void;
+  /** 登记 vault 文件命中（Raw/ 回退或零索引），返回分配的全局编号。 */
+  registerRaw(path: string, title: string, snippet: string): string;
+}
+
+export function createCitationCollector(): KbCitationCollector {
+  const list: KbCitation[] = [];
+  let counter = 0;
+  return {
+    list,
+    register(hits) {
+      for (const hit of hits) {
+        counter += 1;
+        hit.key = `K${counter}`;
+        // 图谱条目没有可核对的原文，不进脚注清单（模型仍可在正文里提及）。
+        if (hit.kind === "graph") continue;
+        list.push({
+          n: counter,
+          key: hit.key,
+          kind: hit.kind,
+          path: hit.path,
+          ...(hit.title ? { title: hit.title } : {}),
+          headingPath: hit.headingPath,
+          text: hit.text,
+        });
+      }
+    },
+    registerRaw(path, title, snippet) {
+      counter += 1;
+      const key = `K${counter}`;
+      list.push({ n: counter, key, kind: "raw", path, headingPath: [], text: snippet });
+      return key;
+    },
+  };
 }
 
 function textResult(text: string, details: Record<string, unknown> = {}) {
@@ -111,6 +165,34 @@ function readmeTemplate(vault: KbVault): string {
     projectName: vault.kb.project_name,
     description: vault.kb.description,
   });
+}
+
+/** 知识库检索片段的字符上限：20 条命中也不能把下游 prompt 撑爆，需要更多上下文让模型按小节读取。 */
+const KB_SEARCH_SNIPPET_LIMIT = 360;
+
+/** kb_search 的命中条目：编号 + 位置面包屑 + 片段，末尾给出可直接调用的小节读取方式。 */
+function formatSearchHit(hit: KbSearchHit): string {
+  const crumbs = hit.headingPath.length ? ` › ${hit.headingPath.join(" › ")}` : "";
+  let head: string;
+  if (hit.kind === "history_case" || hit.kind === "clarify") {
+    head = `[${hit.key}] ${hit.kind === "history_case" ? "历史用例" : "澄清结论"} ${hit.path}（相关度 ${hit.relevance}）`;
+  } else if (hit.kind === "graph") {
+    head = `[${hit.key}] 知识图谱：${hit.graphPath ?? hit.path}（相关度 ${hit.relevance}）`;
+  } else {
+    head = `[${hit.key}] ${hit.path}${crumbs}（相关度 ${hit.relevance}）${hit.title ? `\n   页面标题：${hit.title}` : ""}`;
+  }
+  let body: string;
+  if (hit.kind === "image_caption" || hit.kind === "image") {
+    const image = hit.images?.[0];
+    body = `${image ? `   图片：![${image.alt ?? "图片"}](${image.url})\n` : ""}   描述：${hit.text.replace(/^图片描述：/, "")}`;
+  } else {
+    body = `   片段：${hit.text}`;
+  }
+  const hint =
+    hit.kind === "wiki" && hit.headingPath.length
+      ? `\n   需要更多上下文：kb_read(path="${hit.path}", heading="${hit.headingPath[hit.headingPath.length - 1]}")`
+      : "";
+  return `${head}\n${body}${hint}`;
 }
 
 export function createKbTools(session: KbToolSession): ToolDefinition[] {
@@ -176,21 +258,40 @@ export function createKbTools(session: KbToolSession): ToolDefinition[] {
     defineTool({
       name: "kb_read",
       label: "读取知识库文件",
-      description: "读取知识库中的 Markdown / 文本文件。检索或写入前先读 CLAUDE.md（或 AGENTS.md）与 README.md。",
+      description:
+        "读取知识库中的 Markdown / 文本文件。检索或写入前先读 CLAUDE.md（或 AGENTS.md）与 README.md；带 heading 时只返回该标题下的章节（kb_search 结果末尾给出了可直接使用的调用方式），节省上下文。",
       parameters: Type.Object({
         path: Type.String({ description: "相对知识库根目录的文件路径" }),
         max_chars: Type.Optional(Type.Number({ description: "最多返回的字符数，默认 48000", minimum: 500 })),
+        heading: Type.Optional(Type.String({ description: "只读取该标题下的章节（取自 kb_search 结果的小节标题）；省略时读取全文" })),
       }),
       async execute(_id, params) {
         try {
-          const result = readVaultText(vault, params.path, Math.min(params.max_chars ?? 48000, 120000));
-          const notice = result.truncated ? "\n\n（内容过长，已截断）" : "";
+          const heading = params.heading?.trim();
+          // 按小节读取时先读全文再截取：目标章节可能在文件任意位置，不能先按 max_chars 截断
+          const result = readVaultText(vault, params.path, heading ? 128 * 1024 : Math.min(params.max_chars ?? 48000, 120000));
+          let content = result.content;
+          let notice = result.truncated ? "\n\n（内容过长，已截断）" : "";
+          let matchedHeading: string | undefined;
+          if (heading) {
+            const section = extractMarkdownSection(result.content, heading);
+            if (section.matched) {
+              matchedHeading = section.matchedHeading;
+              content = section.text;
+              notice = `\n\n（仅返回小节「${section.matchedHeading}」${section.headings.length > 1 ? `，全文共 ${section.headings.length} 个标题` : ""}）`;
+            } else {
+              // 未命中时回全文并附可用标题，让模型一次自纠错，而不是连续盲试
+              const available = section.headings.slice(0, 60).join(" | ");
+              notice = `\n\n（未找到标题「${heading}」的章节，已返回全文。可用标题：${available}${section.headings.length > 60 ? " …" : ""}）`;
+            }
+          }
           // 图片相对路径统一换成可访问 URL，避免模型自行拼接出 404 链接。
-          const content = rewriteAttachmentUrls(vault.kb.id, result.content);
+          content = rewriteAttachmentUrls(vault.kb.id, content);
           return textResult(`# ${result.path}\n\n${content}${notice}`, {
             path: result.path,
             size: result.size,
             truncated: result.truncated,
+            heading: matchedHeading,
           });
         } catch (err) {
           // 与 kb_list 一致：读取失败时附上可用文件清单，模型无需再盲试路径。
@@ -209,23 +310,48 @@ export function createKbTools(session: KbToolSession): ToolDefinition[] {
       name: "kb_search",
       label: "检索知识库",
       description:
-        "按关键词 / 模块名 / 场景检索知识库正文，返回命中的文件路径、标题与片段。检索不到时不要编造。",
+        "混合检索（语义 + 关键词 + 双链 + 图谱）知识库的分块索引，返回按相关度排序的命中：页面路径、小节标题、回填后的正文片段与 [K编号]。需要更多上下文时用 kb_read 传 heading 只读该小节。检索不到时不要编造。",
       parameters: Type.Object({
-        query: Type.String({ description: "检索词，可用空格分隔多个关键词" }),
-        limit: Type.Optional(Type.Number({ description: "最多返回条数，默认 20", minimum: 1, maximum: 50 })),
+        query: Type.String({ description: "检索词：问题、模块名、场景或业务编号均可，可用空格分隔多个关键词" }),
+        limit: Type.Optional(Type.Number({ description: "最多返回条数，默认 12", minimum: 1, maximum: 30 })),
       }),
       async execute(_id, params) {
-        const hits = searchVault(vault, params.query, params.limit ?? 20);
-        if (!hits.length) {
+        const query = params.query.trim();
+        const limit = Math.min(Math.max(1, Math.floor(params.limit ?? 12)), 30);
+        const { hits, indexed, synonyms } = await searchKnowledgeBase(vault.kb.id, query, {
+          topK: limit,
+          snippetLimit: KB_SEARCH_SNIPPET_LIMIT,
+        });
+        // Raw/ 原始素材不参与分块索引（对话上传的归档件在生成模块页之前只在这里可查）：
+        // 已有分块时把文件扫描限定在 Raw/ 路径补在末尾；库尚未同步（零分块）时整体回退文件扫描。
+        const seen = new Set(hits.map((hit) => hit.path.replace(/\.md$/i, "")));
+        const fileHits = searchVault(vault, query, limit)
+          .filter((hit) => (indexed ? hit.path.startsWith(`${KB_RAW_DIR}/`) : true))
+          .filter((hit) => !seen.has(hit.path.replace(/\.md$/i, "")));
+        const total = hits.length + fileHits.length;
+        if (!total) {
           return textResult(
-            `未在「${vault.kb.name}」中检索到与「${params.query}」相关的内容。\n可以换用同义词、模块名或更短的关键词；仍无结果时说明库内暂无相关内容。`,
-            { count: 0 },
+            `未在「${vault.kb.name}」中检索到与「${query}」相关的内容。\n可以换用同义词、模块名或更短的关键词；仍无结果时说明库内暂无相关内容。`,
+            { count: 0, indexed },
           );
         }
-        const lines = hits.map(
-          (hit, i) => `${i + 1}. ${hit.path} · ${hit.title}（相关度 ${hit.score}）\n   ${hit.snippet}`,
-        );
-        return textResult(lines.join("\n\n"), { count: hits.length });
+        // [K编号] 重编为本轮全局唯一：条目展示编号不随多次检索重复（回答引用仍用 [[页面#小节]] 内联写法）
+        session.citations?.register(hits);
+        const synonymNote = synonyms?.length ? `同义映射（查询写法 = 库内写法）：${synonyms.map((s) => `[${s}]`).join(" ")}\n` : "";
+        const lines = [
+          `命中 ${total} 条（按相关度排序；回答中引用来源时写成 [[页面路径#小节标题]]，路径与小节标题原样取自条目，写在同一行内）：${synonymNote ? `\n${synonymNote}` : ""}`,
+          ...hits.map(formatSearchHit),
+          ...fileHits.map((hit) => {
+            const key = session.citations?.registerRaw(hit.path, hit.title, hit.snippet) ?? `K?`;
+            return [`[${key}] ${hit.path} · ${hit.title}（原始素材，相关度 ${hit.score}）`, `   片段：${hit.snippet}`].join("\n");
+          }),
+        ];
+        return textResult(lines.join("\n\n"), {
+          count: total,
+          indexed,
+          hits,
+          files: fileHits.map((hit) => ({ path: hit.path, title: hit.title, score: hit.score })),
+        });
       },
     }),
 
@@ -233,12 +359,34 @@ export function createKbTools(session: KbToolSession): ToolDefinition[] {
       name: "kb_images",
       label: "检索知识库图片",
       description:
-        "按关键词检索知识库已索引的图片（含图片描述），返回可直接嵌入回答的 Markdown 图片语法与来源页面。回答涉及界面图 / 流程图 / 配图时使用。",
+        "按关键词检索知识库已索引的图片（含图片描述），返回可直接嵌入回答的 Markdown 图片语法与来源页面。回答涉及库内已有的界面图 / 原型图 / 配图时使用；流程、状态流转类问题直接用 Mermaid 画图，不必找图片。",
       parameters: Type.Object({
         query: Type.Optional(Type.String({ description: "关键词，可匹配图片描述、文件名或来源页面；留空列出全部" })),
         limit: Type.Optional(Type.Number({ description: "最多返回条数，默认 8", minimum: 1, maximum: 24 })),
       }),
       async execute(_id, params) {
+        const query = params.query?.trim();
+        // 带查询时先走描述分块的混合排序：视觉描述是自然语言，bigram 比子串匹配稳得多
+        if (query) {
+          const ranked = await searchKbImages(vault.kb.id, query, params.limit ?? 8);
+          if (ranked.length) {
+            const lines = ranked.map((hit) => {
+              const alt = (hit.caption ?? hit.alt ?? hit.page).replace(/[[\]\n]/g, " ").slice(0, 60);
+              return [
+                `${hit.page}`,
+                `   ![${alt}](${hit.url})`,
+                hit.caption ? `   描述：${hit.caption.slice(0, 120)}` : null,
+              ]
+                .filter(Boolean)
+                .join("\n");
+            });
+            return textResult(
+              [`命中 ${ranked.length} 张图片（按相关度排序；下面的图片写法请原样嵌入回答，不要改写）：`, ...lines].join("\n\n"),
+              { count: ranked.length, hits: ranked },
+            );
+          }
+        }
+        // 无查询或描述分块零命中：回退 alt / 描述 / 来源的子串匹配
         const rows = listImages(vault.kb.id, 0, 500);
         if (!rows.length) {
           return textResult(`「${vault.kb.name}」尚未索引任何图片（可在知识库详情页同步目录并生成图片描述）。`, { count: 0 });
@@ -268,7 +416,7 @@ export function createKbTools(session: KbToolSession): ToolDefinition[] {
             .join("\n");
         });
         return textResult(
-          [`命中 ${matched.length} 张图片（Markdown 可直接嵌入回答）：`, ...lines].join("\n\n"),
+          [`命中 ${matched.length} 张图片（下面的图片写法请原样嵌入回答，不要改写）：`, ...lines].join("\n\n"),
           { count: matched.length },
         );
       },

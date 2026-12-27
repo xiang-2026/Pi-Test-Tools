@@ -14,6 +14,8 @@ export interface KbChatMessageRow {
   role: KbChatRole;
   content: string;
   created_at: string;
+  /** 消息附加元数据（JSON）：助手消息带脚注引用映射（[K编号] → 原文与位置）。 */
+  meta_json?: string | null;
 }
 
 export interface KbProposalRow {
@@ -51,8 +53,10 @@ export function appendKbChatMessage(
   conversationId: string,
   role: KbChatRole,
   content: string,
+  meta?: unknown,
 ): KbChatMessageRow {
   ensureKbConversationRow(kbId, conversationId);
+  const metaJson = meta === undefined ? null : JSON.stringify(meta);
   const row: KbChatMessageRow = {
     id: newId("kbm"),
     kb_id: kbId,
@@ -60,11 +64,12 @@ export function appendKbChatMessage(
     role,
     content,
     created_at: nowIso(),
+    meta_json: metaJson,
   };
   run(
-    `INSERT INTO kb_chat_messages (id, kb_id, conversation_id, role, content, created_at)
-     VALUES (?, ?, ?, ?, ?, ?)`,
-    [row.id, row.kb_id, row.conversation_id, row.role, row.content, row.created_at],
+    `INSERT INTO kb_chat_messages (id, kb_id, conversation_id, role, content, created_at, meta_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    [row.id, row.kb_id, row.conversation_id, row.role, row.content, row.created_at, row.meta_json],
   );
   return row;
 }

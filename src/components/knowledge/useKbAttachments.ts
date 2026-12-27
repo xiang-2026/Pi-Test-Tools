@@ -25,7 +25,7 @@ export interface KbAttachment {
   warnings: string[];
 }
 
-export const MAX_KB_ATTACHMENTS = 8;
+export const MAX_KB_ATTACHMENTS = 20;
 
 const POLL_INTERVAL_MS = 600;
 const MAX_WAIT_MS = 15 * 60_000;
@@ -100,7 +100,7 @@ export function useKbAttachments(scope: ParseScopeId, onLimit?: (max: number) =>
   }, [items]);
 
   const addFiles = useCallback(
-    (files: File[] | FileList) => {
+    (files: File[] | FileList, displayNames?: string[]) => {
       const incoming = [...files];
       if (!incoming.length) return;
       const current = itemsRef.current;
@@ -112,16 +112,18 @@ export function useKbAttachments(scope: ParseScopeId, onLimit?: (max: number) =>
       const accepted = incoming.slice(0, room);
       if (accepted.length < incoming.length) onLimit?.(MAX_KB_ATTACHMENTS);
       const created: Array<{ item: KbAttachment; file: File }> = [];
-      for (const file of accepted) {
+      accepted.forEach((file, index) => {
         const id = nextId();
         pendingFilesRef.current.set(id, file);
         const objectUrl = file.type.startsWith("image/") ? URL.createObjectURL(file) : undefined;
         if (objectUrl) urlsRef.current.push(objectUrl);
+        // 目录选择时展示相对路径（目录/子目录/文件名），单文件保持原名
+        const name = displayNames?.[index]?.trim() || file.name;
         created.push({
           file,
-          item: { id, name: file.name, size: file.size, mime: file.type || "application/octet-stream", objectUrl, status: "parsing", warnings: [] },
+          item: { id, name, size: file.size, mime: file.type || "application/octet-stream", objectUrl, status: "parsing", warnings: [] },
         });
-      }
+      });
       // 先提交纯数据更新，再在事件上下文里启动解析任务（副作用在渲染之外）。
       setItems([...current, ...created.map((c) => c.item)]);
       for (const { item, file } of created) void parse(item.id, file);

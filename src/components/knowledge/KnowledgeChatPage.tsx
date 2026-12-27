@@ -10,13 +10,16 @@ import ModelPicker from "@/components/ui/ModelPicker";
 import PermissionModeSwitch, { usePermissionMode } from "@/components/ui/PermissionModeSwitch";
 import RadialAttachFab, { type RadialAttachAction } from "@/components/ui/RadialAttachFab";
 import { useToast } from "@/components/ui/Toast";
-import { useKbAttachments, type KbAttachment } from "@/components/knowledge/useKbAttachments";
+import { useKbAttachments, MAX_KB_ATTACHMENTS, type KbAttachment } from "@/components/knowledge/useKbAttachments";
 import { fetchModelsAction, setActiveModelAction, type ClientModel } from "@/actions/models";
 import { fetchKbSuggestionsAction, fetchKnowledgeOptionsAction, pickKnowledgeBaseFolderAction, type CreateKnowledgeBaseFromFolderResult, type PickedFolderInfo } from "@/actions/knowledge";
 import type { KnowledgeOption } from "@/lib/queries";
 import { UPLOAD_ACCEPT, UPLOAD_MAX_BYTES } from "@/lib/parse/scopes";
+// 目录导入的受支持格式集合：由 UPLOAD_ACCEPT 拆出，目录遍历时按扩展名过滤
+const UPLOAD_EXT_SET = new Set(UPLOAD_ACCEPT.split(",").map((ext) => ext.trim().toLowerCase()));
 import { streamSse, type SseProgress, type SseProposal } from "@/lib/sse";
 import { KB_FINAL_MARK } from "@/lib/kb/final-mark";
+import type { KbCitation } from "@/lib/kb/tools";
 import type { KnowledgeBase } from "@/lib/types";
 
 /** 待确认创建的知识库：含「复制进项目存储区」的目标位置与规模。 */
@@ -47,6 +50,8 @@ interface Msg {
   thinkingSeconds?: number;
   /** 随消息发送的附件文件名（气泡下方以 pill 展示，对齐 ZCode）。 */
   attachments?: string[];
+  /** 脚注引用映射（[K编号] → 原文与位置）：回答下方渲染来源块，点击编号可核对原文。 */
+  citations?: KbCitation[];
 }
 
 /** 历史会话条目（问答页「历史」下拉）：跨全部知识库，置顶优先。 */
@@ -70,13 +75,11 @@ export interface Attachment {
 /** 首页入口带入对话页的首条附件（sessionStorage 暂存键）。 */
 export const KB_PENDING_ATTACHMENT_KEY = "tcs.kbPendingAttachment";
 
-/** Lucian #011 径向上传菜单的四个入口：按类型预过滤文件选择器（accept 与 UPLOAD_ACCEPT 同源拆分，
-    「全部」保留原回形针按钮不过滤的行为）。 */
+/** Lucian #011 径向上传菜单的三个入口：「文件」全部受支持格式、「图片」带缩略图预览、「目录」整目录批量导入 */
 const KB_ATTACH_ACTIONS: RadialAttachAction[] = [
+  { key: "file", label: "文件", icon: "file", accept: UPLOAD_ACCEPT, tone: "linear-gradient(140deg,#6fa6ff,#2e7bdb)" },
   { key: "image", label: "图片", icon: "image", accept: ".png,.jpg,.jpeg,.webp", tone: "linear-gradient(140deg,#ffb066,#ff7a45)" },
-  { key: "doc", label: "文档", icon: "file", accept: ".pdf,.doc,.docx,.ppt,.pptx,.xls,.xlsx", tone: "linear-gradient(140deg,#6fa6ff,#2e7bdb)" },
-  { key: "text", label: "文本", icon: "text", accept: ".md,.markdown,.txt,.csv,.json,.html,.htm,.yaml,.yml", tone: "linear-gradient(140deg,#4dddb4,#159c77)" },
-  { key: "all", label: "全部", icon: "paperclip", accept: UPLOAD_ACCEPT, tone: "linear-gradient(140deg,#a794f7,#6a56d6)" },
+  { key: "dir", label: "目录", icon: "folder", accept: "", tone: "linear-gradient(140deg,#a794f7,#6a56d6)" },
 ];
 
 const SUGGESTED_QUESTIONS = [
@@ -168,7 +171,8 @@ export function thinkingTail(text: string, max = 64): string {
  * 思考块（对齐 ZCode Reasoning 的实现要点）：
  * - 计时下沉到本组件：只有思考中才每秒 tick，父级消息列表不再为「第 N 秒」整页重渲染；
  * - 思考正文自动锁定底部：流式追加时保持看到最新推理，用户上翻则不强拉；
- * - 折叠态展示末行摘要（thinkingTail），展开后隐藏预览。
+ * - 展开跟随（对齐 ZCode）：思考流式输出时自动展开，本轮结束后自动收起；用户手动展开/收起后
+ *   以用户的操作为准，不再自动切换；思考内容随消息持久化，刷新后仍可展开回看。
  */
 function ThinkingBlock({
   text,
@@ -186,6 +190,8 @@ function ThinkingBlock({
   seconds?: number;
 }) {
   const preRef = useRef<HTMLPreElement>(null);
+  const detailsRef = useRef<HTMLDetailsElement>(null);
+  const userToggledRef = useRef(false);
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
@@ -196,6 +202,14 @@ function ThinkingBlock({
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, [live, ended]);
+
+  // 展开跟随：思考增量到达时自动展开；本轮完成自动收起；用户手动切换后不再自动干预。
+  useEffect(() => {
+    const el = detailsRef.current;
+    if (!el) return;
+    if (live && active && !userToggledRef.current) el.open = true;
+    else if (!live && !userToggledRef.current) el.open = false;
+  }, [live, active]);
 
   useEffect(() => {
     if (!live) return;
@@ -212,8 +226,13 @@ function ThinkingBlock({
     : (seconds ?? 0);
 
   return (
-    <details className={`kb-thinking${live && active ? " active" : ""}`}>
-      <summary>
+    <details ref={detailsRef} className={`kb-thinking${live && active ? " active" : ""}`}>
+      <summary
+        onClick={() => {
+          // 用户点过折叠头之后，展开状态交给用户控制（本轮内不再自动开合）
+          userToggledRef.current = true;
+        }}
+      >
         <svg className="kb-thinking-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
           <path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z" />
           <path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z" />
@@ -291,6 +310,16 @@ export default function KnowledgeChatPage({
   // 知识库选择：首页入口默认不选中（占位「选择知识库」）；对话页进入时即为当前知识库。
   const [kbOptions, setKbOptions] = useState<KnowledgeOption[]>([]);
   const [selectedKbId, setSelectedKbId] = useState(entryOnly || kb?.id === "all" ? "" : (kb?.id ?? ""));
+  // 回答里的 [[页面路径#小节标题]] 来源引用：跳到该知识库详情页的 Wiki 标签并定位到页面 / 小节。
+  // 「全部知识库」没有可落地的单个库，不传 handler（此时 wikilink 按纯文本渲染）。
+  const citationKbId = selectedKbId || (kb?.id === "all" ? "" : (kb?.id ?? ""));
+  const openCitation = (target: string, anchor: string) => {
+    if (!citationKbId) return;
+    const qs = new URLSearchParams();
+    if (target) qs.set("page", target);
+    if (anchor) qs.set("anchor", anchor);
+    router.push(`/knowledge-base/${encodeURIComponent(citationKbId)}${qs.toString() ? `?${qs.toString()}` : ""}`);
+  };
   const [kbMenuOpen, setKbMenuOpen] = useState(false);
   const [kbQuery, setKbQuery] = useState("");
   // 新建知识库：吊起原生文件夹选择器（macOS Finder），选中目录后复制进项目存储区，确认后才建库。
@@ -326,6 +355,7 @@ export default function KnowledgeChatPage({
   // 回答内图片点击放大（对话命中图片的适配展示）。
   const [zoomImage, setZoomImage] = useState<{ src: string; alt: string } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const dirFileRef = useRef<HTMLInputElement>(null);
   // 知识库主脑会话：conversationId 用于持久化多轮消息与写入提案；刷新后从 sessionStorage 恢复。
   const [conversationId, setConversationId] = useState<string | null>(null);
   // 执行权限（对齐 ZCode 权限模式）：按会话保存，新会话沿用最近一次选择。
@@ -581,7 +611,7 @@ export default function KnowledgeChatPage({
   };
 
   // 选择/拖拽/粘贴文件：超限与超大小直接提示，其余进入逐文件解析队列。
-  const acceptFiles = (files: FileList | File[] | null | undefined) => {
+  const acceptFiles = (files: FileList | File[] | null | undefined, displayNames?: string[]) => {
     const list = [...(files ?? [])];
     if (!list.length) return;
     const oversize = list.filter((f) => f.size > UPLOAD_MAX_BYTES);
@@ -591,7 +621,33 @@ export default function KnowledgeChatPage({
     }
     if (oversize.length) toast(`${oversize.map((f) => f.name).join("、")} 超过 16MB，已跳过`, "error");
     const rest = list.filter((f) => f.size <= UPLOAD_MAX_BYTES);
-    if (rest.length) addFiles(rest);
+    if (rest.length) addFiles(rest, displayNames);
+  };
+
+  // 目录导入：过滤隐藏目录 / 系统文件与不受支持格式，按相对路径排序后批量加入附件队列。
+  const acceptDirectory = (files: FileList | null | undefined) => {
+    const list = [...(files ?? [])];
+    if (!list.length) return;
+    const supported = list
+      .filter((file) => {
+        const rel = file.webkitRelativePath || file.name;
+        if (rel.split("/").some((segment) => segment.startsWith("."))) return false; // .git / .obsidian / .DS_Store 等
+        const ext = `.${(file.name.split(".").pop() ?? "").toLowerCase()}`;
+        return UPLOAD_EXT_SET.has(ext);
+      })
+      .sort((a, b) => (a.webkitRelativePath || a.name).localeCompare(b.webkitRelativePath || b.name));
+    if (!supported.length) {
+      toast("目录内没有受支持的文件（支持 PDF / Word / PPT / Excel / 图片 / 文本等格式）", "error");
+      return;
+    }
+    const accepted = supported.slice(0, MAX_KB_ATTACHMENTS);
+    if (supported.length > accepted.length) {
+      toast(`目录内受支持文件共 ${supported.length} 个，已导入前 ${accepted.length} 个（单轮上限 ${MAX_KB_ATTACHMENTS}）`, "info");
+    }
+    acceptFiles(
+      accepted,
+      accepted.map((file) => file.webkitRelativePath || file.name),
+    );
   };
 
   if (!kb) {
@@ -763,6 +819,7 @@ export default function KnowledgeChatPage({
                 kb_list: "正在查看知识库目录",
                 kb_read: "正在读取知识库文件",
                 kb_search: "正在检索知识库",
+                kb_images: "正在检索知识库图片",
                 kb_propose_write: permission.mode === "yolo" ? "正在写入知识库" : "正在整理写入提案",
                 kb_propose_init: permission.mode === "yolo" ? "正在初始化知识库规则" : "正在生成初始化提案",
               };
@@ -818,6 +875,7 @@ export default function KnowledgeChatPage({
               answer?: string;
               proposals?: number;
               proposalErrors?: Array<{ path: string; reason: string }>;
+              citations?: KbCitation[];
             } | undefined;
             // 写入提案全部未通过校验时明确提示，避免「模型说已提交、界面却什么都没有」的错觉。
             if (data?.proposalErrors?.length && (data.proposals ?? 0) === 0) {
@@ -838,6 +896,7 @@ export default function KnowledgeChatPage({
                 via: data?.via,
                 // 服务端带回的最终答案是权威版本（流式增量可能只是模型的中间叙述）。
                 text: data?.answer?.trim() || last.text || "（未返回内容）",
+                citations: data?.citations?.length ? data.citations : last.citations,
                 ...finalize,
               };
               // 完全访问模式：本轮直接写入的记录追加为一条助手消息（服务端已持久化，刷新恢复后同样可见）。
@@ -964,7 +1023,7 @@ export default function KnowledgeChatPage({
       const res = await fetch(`/api/kb-chat?conversationId=${encodeURIComponent(id)}`, { cache: "no-store" });
       if (!res.ok) throw new Error("会话加载失败");
       const data = (await res.json()) as {
-        messages?: Array<{ role: string; content: string; created_at: string }>;
+        messages?: Array<{ role: string; content: string; created_at: string; meta_json?: string | null }>;
         proposals?: Array<{
           id: string;
           path: string;
@@ -976,12 +1035,26 @@ export default function KnowledgeChatPage({
         }>;
       };
       const rows = (data.messages ?? []).filter((r) => r.role === "user" || r.role === "assistant");
+      const metaOf = (raw?: string | null): Pick<Msg, "citations" | "thinking" | "thinkingSeconds"> | undefined => {
+        if (!raw) return undefined;
+        try {
+          const parsed = JSON.parse(raw) as { citations?: KbCitation[]; thinking?: string; thinkingSeconds?: number };
+          const out: Pick<Msg, "citations" | "thinking" | "thinkingSeconds"> = {};
+          if (parsed.citations?.length) out.citations = parsed.citations;
+          if (parsed.thinking) out.thinking = parsed.thinking;
+          if (parsed.thinkingSeconds) out.thinkingSeconds = parsed.thinkingSeconds;
+          return Object.keys(out).length ? out : undefined;
+        } catch {
+          return undefined;
+        }
+      };
       setMessages(
         rows.map((r) => ({
           role: r.role as Msg["role"],
           text: r.content,
           skill,
           createdAt: parseDbTime(r.created_at),
+          ...metaOf(r.meta_json),
         })),
       );
       setProposals(
@@ -1613,13 +1686,17 @@ export default function KnowledgeChatPage({
           />
           <div className="welcome-box-foot has-attach">
             <div className="welcome-foot-left">
-              {/* Lucian #011 径向上传菜单：四类入口预过滤 accept，选中即打开对应文件选择器 */}
+              {/* Lucian #011 径向上传菜单：「文件」多选 / 「目录」整目录批量导入 */}
               <RadialAttachFab
                 actions={KB_ATTACH_ACTIONS}
                 disabled={busy}
-                tip="上传文件（PDF / Word / PPT / Excel / 图片 / 文本），支持多选、拖拽与粘贴"
+                tip="上传文件（PDF / Word / PPT / Excel / 图片 / 文本）或整个目录，支持多选、拖拽与粘贴"
                 onPick={(accept) => {
-                  // 按入口同步改写隐藏 input 的 accept 再触发点击；拖拽 / 粘贴路径不受影响
+                  // 「文件」按入口改写隐藏 input 的 accept；「目录」走 webkitdirectory 选择器
+                  if (!accept) {
+                    dirFileRef.current?.click();
+                    return;
+                  }
                   const input = fileRef.current;
                   if (!input) return;
                   input.accept = accept;
@@ -1636,6 +1713,17 @@ export default function KnowledgeChatPage({
                   acceptFiles(e.target.files);
                   // 允许再次选择同一批文件
                   if (fileRef.current) fileRef.current.value = "";
+                }}
+              />
+              <input
+                ref={dirFileRef}
+                type="file"
+                hidden
+                multiple
+                {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
+                onChange={(e) => {
+                  acceptDirectory(e.target.files);
+                  if (dirFileRef.current) dirFileRef.current.value = "";
                 }}
               />
               {/* 执行权限（对齐 ZCode）：仅单库本地 wiki 的主脑技能会写文件；首页入口沿用到对话页 */}
@@ -1765,7 +1853,7 @@ export default function KnowledgeChatPage({
       {messages.length === 0 ? (
         <div className="welcome kb-chat-welcome">
           <div className="kb-welcome-title">
-            <h2 className="welcome-title">{skill === "ai-knowledge-base" ? "知识库·对话" : "知识库问答"}</h2>
+            <h2 className="welcome-title">{skill === "ai-knowledge-base" ? "知识库 · 问答" : "知识库问答"}</h2>
             <span className="kb-help" tabIndex={0} aria-label="知识库问答说明">
               <span aria-hidden>?</span>
               <span className="kb-help-tip" role="tooltip">
@@ -1868,7 +1956,52 @@ export default function KnowledgeChatPage({
                                 )}
                                 {bodyText ? (
                                   <>
-                                    <Markdown source={bodyText} />
+                                    <Markdown
+                                      source={bodyText}
+                                      onWikiLink={citationKbId ? openCitation : undefined}
+                                      onFootnote={(key) => {
+                                        const cited = m.citations?.find((x) => x.key === key);
+                                        if (cited) openCitation(cited.path, cited.headingPath[cited.headingPath.length - 1] ?? "");
+                                      }}
+                                      onDiagramRegenerate={(source, error) => {
+                                        // 图表重生成（对齐 Knowly diagram_regenerate）：源码 + 错误发回模型修正重渲染
+                                        void send(
+                                          [
+                                            "上一条回答里的 Mermaid 流程图渲染失败，请在保持表达内容不变的前提下修正语法，重新输出完整流程图（遵守流程图规范：flowchart TD/LR、[步骤]/{判断}、节点不超过 12 个、无子图/样式指令/HTML）。",
+                                            `渲染错误信息：${error.replace(/\s+/g, " ").slice(0, 200)}`,
+                                            "",
+                                            "原始源码：",
+                                            "```mermaid",
+                                            source,
+                                            "```",
+                                          ].join("\n"),
+                                        );
+                                      }}
+                                    />
+                                    {!streamingTurn && m.citations?.length ? (
+                                      <div className="kb-citations">
+                                        <div className="kb-citations-title">来源（编号对应原文，可核对）</div>
+                                        {m.citations.map((c) => (
+                                          <div key={c.key} className="kb-citation-item">
+                                            <button
+                                              type="button"
+                                              className="kb-citation-key"
+                                              title="打开来源页面"
+                                              onClick={() => openCitation(c.path, c.headingPath[c.headingPath.length - 1] ?? "")}
+                                            >
+                                              [{c.key}]
+                                            </button>
+                                            <div className="kb-citation-main">
+                                              <div className="kb-citation-path">
+                                                {c.path}
+                                                {c.headingPath.length ? ` › ${c.headingPath.join(" › ")}` : ""}
+                                              </div>
+                                              <div className="kb-citation-text" title={c.text}>{c.text}</div>
+                                            </div>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    ) : null}
                                     {/* 生成中：正文末尾换行追加打字动画，完成后自动消失（对齐 ZCode 流式光标） */}
                                     {streamingTurn && !m.stopped && (
                                       <span className="kb-bubble-loading" aria-label="正在生成回答">

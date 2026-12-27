@@ -261,6 +261,59 @@ export function stripFrontmatter(text: string): string {
   return text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "").trim();
 }
 
+export interface MarkdownSection {
+  matched: boolean;
+  /** 实际命中的标题原文（查询可能是前缀 / 包含匹配）。 */
+  matchedHeading?: string;
+  /** 小节正文（含标题行，到下一个同级或更高级标题为止；代码块内的 # 行不算标题）。 */
+  text: string;
+  /** 全文标题清单，未命中时供调用方回显、让模型自纠错。 */
+  headings: string[];
+}
+
+const HEADING_LINE_RE = /^(#{1,6})\s+(.+?)\s*#*\s*$/;
+
+/**
+ * 按标题截取 Markdown 小节：给 Agent「只读这一节」的能力，避免为一个小节把整篇 48K 塞进上下文。
+ * 标题匹配依次尝试：全等 → 标题包含查询 → 查询包含标题（≥2 字）。
+ */
+export function extractMarkdownSection(markdown: string, heading: string): MarkdownSection {
+  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  const target = heading.trim().replace(/^#+\s*/, "").toLowerCase();
+  const headings: string[] = [];
+  const found: Array<{ index: number; level: number; text: string }> = [];
+  let inFence = false;
+  for (let i = 0; i < lines.length; i++) {
+    if (/^```/.test(lines[i])) inFence = !inFence;
+    if (inFence) continue;
+    const m = HEADING_LINE_RE.exec(lines[i]);
+    if (!m) continue;
+    const text = m[2].trim();
+    headings.push(text);
+    found.push({ index: i, level: m[1].length, text });
+  }
+  if (!target) return { matched: false, text: "", headings };
+  const lowerOf = (text: string) => text.toLowerCase();
+  const hit =
+    found.find((h) => lowerOf(h.text) === target) ??
+    found.find((h) => lowerOf(h.text).includes(target)) ??
+    found.find((h) => h.text.length >= 2 && target.includes(lowerOf(h.text)));
+  if (!hit) return { matched: false, text: "", headings };
+
+  let end = lines.length;
+  inFence = false;
+  for (let i = hit.index + 1; i < lines.length; i++) {
+    if (/^```/.test(lines[i])) inFence = !inFence;
+    if (inFence) continue;
+    const m = HEADING_LINE_RE.exec(lines[i]);
+    if (m && m[1].length <= hit.level) {
+      end = i;
+      break;
+    }
+  }
+  return { matched: true, matchedHeading: hit.text, text: lines.slice(hit.index, end).join("\n").trim(), headings };
+}
+
 /** 生成 Obsidian 风格 frontmatter（title/tags/aliases/summary）。 */
 export function buildFrontmatter(fields: {
   title?: string;

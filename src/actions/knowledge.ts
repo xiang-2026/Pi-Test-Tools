@@ -1,6 +1,8 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import { saveKbLexiconEntry, type KbLexiconEntry } from "@/lib/kb/lexicon";
+import { all } from "@/lib/db";
 import { isAbsolute, resolve } from "node:path";
 import {
   addActivity,
@@ -283,4 +285,42 @@ export async function saveKbSuggestionsAction(text: string): Promise<string[]> {
   setSetting(KB_CHAT_SUGGESTIONS_KEY, list.join("\n"));
   revalidatePath("/knowledge-base");
   return list.length ? list : KB_CHAT_SUGGESTIONS_DEFAULT;
+}
+
+/** 图谱实体别名导入同义词表：按关系数取高价值实体（默认前 40 个），别名与主词一致的跳过。 */
+export async function importGraphAliasesAction(
+  kbId: string,
+  minDegree = 2,
+  cap = 40,
+): Promise<{ imported: number; skipped: number }> {
+  const rows = all<{ name: string; aliases_json: string | null }>(
+    `SELECT n.name, n.aliases_json,
+            (SELECT COUNT(*) FROM kg_edges e
+             WHERE e.kb_id = n.kb_id AND (e.from_id = n.id OR e.to_id = n.id)) AS deg
+     FROM kg_nodes n
+     WHERE n.kb_id = ? AND n.aliases_json IS NOT NULL AND n.aliases_json != '[]'
+     ORDER BY deg DESC, name ASC
+     LIMIT ?`,
+    [kbId, cap],
+  );
+  let imported = 0;
+  let skipped = 0;
+  for (const row of rows) {
+    let aliases: string[] = [];
+    try {
+      const parsed = JSON.parse(row.aliases_json ?? "[]") as unknown;
+      if (Array.isArray(parsed)) aliases = parsed.filter((a): a is string => typeof a === "string" && Boolean(a.trim()));
+    } catch {
+      aliases = [];
+    }
+    const cleaned = aliases.filter((a) => a.trim() && a.trim() !== row.name);
+    if (!cleaned.length) {
+      skipped += 1;
+      continue;
+    }
+    saveKbLexiconEntry(kbId, row.name, cleaned);
+    imported += 1;
+  }
+  revalidatePath("/knowledge-base");
+  return { imported, skipped };
 }

@@ -19,6 +19,7 @@
     "@headlessui/react": "^2.2.10",
     "@tanstack/react-table": "^8.21.3",
     "mammoth": "^1.13.0",
+    "mermaid": "^11.17.2",
     "next": "^15.5.0",
     "pdfjs-dist": "^6.4.299",
     "react": "^19.1.0",

@@ -22,11 +22,12 @@ const SYSTEM_PROMPT = [
   `实体类型（type 必须取以下之一）：${ENTITY_TYPES.join("、")}。`,
   `关系类型（relation 必须取以下之一）：${RELATION_TYPES.join("、")}。`,
   "输出严格 JSON，格式：",
-  '{"entities":[{"name":"实体名","type":"类型","description":"一句话说明","aliases":["别名"]}],"relations":[{"from":"实体名","to":"实体名","relation":"关系类型","evidence":"原文短句"}]}',
+  '{"entities":[{"name":"实体名","type":"类型","description":"一句话说明","aliases":["别名"],"section":"所在小节标题"}],"relations":[{"from":"实体名","to":"实体名","relation":"关系类型","evidence":"原文短句"}]}',
   "约束：",
   "- entities 最多 20 个，relations 最多 30 条；",
   "- name 使用文中原词，同一实体只出现一次；",
   "- from/to 必须是 entities 中出现过的 name；",
+  "- section 是该实体出现位置的小节标题（正文里的「x.y 标题」行或「一、二、三」标题），原样摘抄、不要拼接；不确定时省略；",
   "- evidence 必须是原文中连续的一句话或短语，不超过 80 字；",
   "- 无法确定的关系不要输出。",
 ].join("\n");

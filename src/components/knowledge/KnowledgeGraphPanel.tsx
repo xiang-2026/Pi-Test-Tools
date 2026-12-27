@@ -6,6 +6,7 @@ import {
   getKnowledgeGraphDataAction,
   getKnowledgeGraphStatsAction,
   graphBuildStatusAction,
+  importGraphAliasesAction,
 } from "@/actions/knowledge";
 import { useToast } from "@/components/ui/Toast";
 import GraphPreview, { type GraphViewData } from "./GraphPreview";
@@ -36,8 +37,8 @@ export default function KnowledgeGraphPanel({
 }: {
   kbId: string;
   refreshToken?: number;
-  /** 点击节点标签文案时跳转到对应 wiki 页面 */
-  onOpenWiki?: (path: string) => void;
+  /** 点击节点标签文案时跳转到对应 wiki 页面（带锚点小节时定位到该小节） */
+  onOpenWiki?: (path: string, anchor?: string) => void;
 }) {
   const toast = useToast();
   const [stats, setStats] = useState<GraphStats | null>(null);
@@ -144,6 +145,21 @@ export default function KnowledgeGraphPanel({
     }
   };
 
+  const [aliasesImporting, setAliasesImporting] = useState(false);
+  const importAliases = async () => {
+    if (aliasesImporting) return;
+    setAliasesImporting(true);
+    try {
+      const { imported, skipped } = await importGraphAliasesAction(kbId);
+      if (imported) toast(`已把 ${imported} 个实体的别名导入同义词表（问答检索即时生效）`, "success");
+      else toast(skipped ? "图谱实体暂无可导入的别名" : "图谱暂无实体，请先构建图谱", "info");
+    } catch (err) {
+      toast((err as Error).message || "导入失败", "error");
+    } finally {
+      setAliasesImporting(false);
+    }
+  };
+
   return (
     <section className="kb-panel" aria-busy={building}>
       <div className="kb-panel-head">
@@ -154,6 +170,9 @@ export default function KnowledgeGraphPanel({
           </p>
         </div>
         <div className="kb-panel-actions">
+          <button className="btn" disabled={aliasesImporting || !stats?.nodes} onClick={() => void importAliases()} title="把图谱实体别名写入知识库同义词表，问答检索即时生效">
+            {aliasesImporting ? "导入中…" : "别名入词表"}
+          </button>
           <button className="btn" disabled={building || !!auto?.running} onClick={() => void buildGraph()}>
             {building ? "构建中…" : stats?.nodes ? "重建图谱" : "构建图谱"}
           </button>

@@ -4,19 +4,24 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import Markdown from "@/components/Markdown";
 import Popconfirm from "@/components/ui/Popconfirm";
+import Modal from "@/components/ui/Modal";
 import { useToast } from "@/components/ui/Toast";
 import { slug } from "@/lib/markdown";
-import { streamSse } from "@/lib/sse";
 import KnowledgeChatPage, { KB_PENDING_ATTACHMENT_KEY } from "@/components/knowledge/KnowledgeChatPage";
 import NavIcon from "@/components/layout/NavIcon";
 import { ALL_KNOWLEDGE_BASE } from "@/lib/knowledge-all";
 import {
   createWikiFolderAction,
   createWikiPageAction,
+  deleteKbLexiconAction,
   deleteWikiPageAction,
+  importKbLexiconAction,
+  listKbLexiconAction,
+  saveKbLexiconAction,
   updateWikiPageAction,
   uploadWikiImageAction,
 } from "@/actions/wiki";
+import type { KbLexiconEntry } from "@/lib/kb/lexicon";
 import {
   fetchWikiPageDetailAction,
   fetchWikiPagesAllAction,
@@ -38,7 +43,6 @@ const TYPE_LABELS: Record<string, string> = {
   comparison: "对比分析",
 };
 
-const MD_ACCEPT = ".md,.markdown,.txt";
 const IMAGE_ACCEPT = ".png,.jpg,.jpeg,.webp,.gif,.bmp";
 
 function typeLabel(type: string): string {
@@ -156,6 +160,41 @@ function stripFrontmatter(content: string): string {
 }
 
 /**
+ * 解析 [[目标]] 对应的页面：按 路径 / 文件名 / 标题 / 别名 / slug 尾段 精确匹配，
+ * 失败时按文件名 / 标题前缀唯一匹配兜底。正文双链、图谱标签、对话页引用链接共用同一套规则。
+ */
+function resolveWikiPage(pages: WikiPageListItem[], targetRaw: string): WikiPageListItem | undefined {
+  const target = targetRaw.replace(/\.md$/i, "").trim().toLowerCase();
+  if (!target) return undefined;
+  const fileNameOf = (path: string) => path.split("/").pop()?.replace(/\.md$/i, "").toLowerCase() ?? "";
+  const match = pages.find((page) => {
+    const fileName = fileNameOf(page.path);
+    const slugTail = page.slug.split("/").pop()?.toLowerCase();
+    return (
+      page.path.toLowerCase() === target ||
+      page.path.replace(/\.md$/i, "").toLowerCase() === target ||
+      fileName === target ||
+      page.title.toLowerCase() === target ||
+      (page.aliases ?? []).some((entry) => entry.toLowerCase() === target) ||
+      slugTail === target
+    );
+  });
+  if (match) return match;
+  // 精确匹配失败时（如被截断的未闭合链接），按文件名/标题前缀唯一匹配兜底。
+  const candidates = pages.filter(
+    (page) => fileNameOf(page.path).startsWith(target) || page.title.toLowerCase().startsWith(target),
+  );
+  return candidates.length === 1 ? candidates[0] : undefined;
+}
+
+/** 滚动到标题锚点。Markdown 标题 id 由 slug() 生成且已含 h- 前缀，这里不能再叠一层（否则选择器永不匹配）。 */
+function scrollToHeading(anchor: string): void {
+  setTimeout(() => {
+    document.querySelector(`#${CSS.escape(slug(anchor))}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, 250);
+}
+
+/**
  * 知识库页面组件，两种模式：
  * - kbId 提供（知识库详情页）：三栏工作台（目录树 + 文件内容 + Pi 对话）；
  * - kbId 缺省（/knowledge-base 首页）：跨全部知识库的 Pi 对话入口。
@@ -165,8 +204,8 @@ export default function KnowledgeHome({
   jumpTo,
 }: {
   kbId?: string;
-  /** 图谱标签跳转：打开指定路径的页面；nonce 递增保证同页重复触发 */
-  jumpTo?: { path: string; nonce: number } | null;
+  /** 外部跳转：打开指定页面（路径 / 文件名 / 标题 / 别名）并可选滚到小节；nonce 递增保证同页重复触发 */
+  jumpTo?: { path: string; nonce: number; anchor?: string } | null;
 }) {
   const toast = useToast();
   const router = useRouter();
@@ -178,10 +217,19 @@ export default function KnowledgeHome({
   // 新建文件夹：表单开关与名称
   const [newFolderOpen, setNewFolderOpen] = useState(false);
   const [newFolderName, setNewFolderName] = useState("");
-  // 树工具栏「更多操作」下拉（新建文件 / 新建文件夹 / LLM 整理）
+  // 树工具栏「更多操作」下拉（新建文件 / 新建文件夹 / 同义词表）
   const [moreOpen, setMoreOpen] = useState(false);
   const moreRef = useRef<HTMLDivElement>(null);
   const [folderCreating, setFolderCreating] = useState(false);
+  // 同义词表（借鉴 Knowly 全局词表）：主词 + 别名同义组，问答检索查询侧扩展召回
+  const [lexiconOpen, setLexiconOpen] = useState(false);
+  const [lexiconRows, setLexiconRows] = useState<KbLexiconEntry[]>([]);
+  const [lexiconLoading, setLexiconLoading] = useState(false);
+  const [lexiconTerm, setLexiconTerm] = useState("");
+  const [lexiconAliases, setLexiconAliases] = useState("");
+  const [lexiconSaving, setLexiconSaving] = useState(false);
+  const [lexiconImportText, setLexiconImportText] = useState("");
+  const [lexiconImportNote, setLexiconImportNote] = useState<string | null>(null);
 
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [detail, setDetail] = useState<WikiPageDetailItem | null>(null);
@@ -190,12 +238,14 @@ export default function KnowledgeHome({
   const [editFolder, setEditFolder] = useState("");
   const [editContent, setEditContent] = useState("");
   const [saving, setSaving] = useState(false);
+  // 笔记属性面板：默认收起，打开新页面时复位
+  const [propsOpen, setPropsOpen] = useState(false);
+  useEffect(() => {
+    setPropsOpen(false);
+  }, [detail?.path]);
   const [uploading, setUploading] = useState(false);
-  const [llmBusy, setLlmBusy] = useState(false);
-  const [llmProgress, setLlmProgress] = useState("");
 
   const contentRef = useRef<HTMLTextAreaElement>(null);
-  const llmFileRef = useRef<HTMLInputElement>(null);
   const imageFileRef = useRef<HTMLInputElement>(null);
 
   const loadPages = useCallback(
@@ -268,22 +318,29 @@ export default function KnowledgeHome({
     }
   };
 
+  // 外部跳转的 nonce 去重（图谱标签 / 对话页引用链接）
+  const lastJumpNonceRef = useRef(-1);
+
   // 内容区默认展示排序第一的文件：页面列表加载后未选中任何页面时，自动打开第一项（删除当前页后同样回到首个文件）
   useEffect(() => {
     if (!kbId || mode !== "view") return;
+    // 有待处理的外部跳转时让位：否则「自动打开第一页」与「跳转目标」并发请求详情，后返回者会覆盖前者
+    if (jumpTo && jumpTo.nonce !== lastJumpNonceRef.current) return;
     if (pages.length && !selectedPath) {
       void openPage(pages[0].path, pages[0].slug);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [kbId, pages, selectedPath, mode]);
+  }, [kbId, pages, selectedPath, mode, jumpTo]);
 
-  // 图谱标签跳转：等页面列表就绪后打开目标页（nonce 去重，路径不存在则忽略）
-  const lastJumpNonceRef = useRef(-1);
+  // 外部跳转：等页面列表就绪后打开目标页，带锚点时滚到该小节（目标不存在则忽略）
   useEffect(() => {
     if (!jumpTo || jumpTo.nonce === lastJumpNonceRef.current || !pages.length) return;
     lastJumpNonceRef.current = jumpTo.nonce;
-    const target = pages.find((p) => p.path === jumpTo.path);
-    if (target) void openPage(target.path, target.slug);
+    const target = resolveWikiPage(pages, jumpTo.path);
+    if (!target) return;
+    void openPage(target.path, target.slug).then(() => {
+      if (jumpTo.anchor) scrollToHeading(jumpTo.anchor);
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [jumpTo, pages]);
 
@@ -411,40 +468,60 @@ export default function KnowledgeHome({
     });
   };
 
-  const llmConvert = async (file: File | undefined) => {
-    if (!file || !selectedKbId) return;
-    if (file.size > 2 * 1024 * 1024) {
-      toast("文件不能超过 2MB", "error");
-      return;
-    }
-    setLlmBusy(true);
-    setLlmProgress("Pi 整理中…");
+  // ---------- 同义词表：加载 / 保存 / 删除 / 批量导入 ----------
+  const openLexicon = async () => {
+    if (!selectedKbId) return;
+    setLexiconOpen(true);
+    setLexiconImportNote(null);
+    setLexiconLoading(true);
     try {
-      const text = await file.text();
-      let pageCount = 0;
-      await streamSse(
-        "/api/kb-wiki-convert",
-        { kbId: selectedKbId, content: text, fileName: file.name },
-        {
-          onDelta: (delta) => setLlmProgress((prev) => `${prev}${delta}`),
-          onThinking: (delta) => setLlmProgress((prev) => `${prev}${delta}`),
-          onDone: (data) => {
-            pageCount = (data as { pages?: unknown[] }).pages?.length ?? 0;
-          },
-          onError: (msg) => toast(msg, "error"),
-        },
-      );
-      await loadPages(selectedKbId);
-      setSelectedPath(null);
-      setDetail(null);
-      setMode("view");
-      toast(pageCount ? `已整理为 ${pageCount} 个页面并重建双向链接索引` : "已整理并重建索引", "success");
+      setLexiconRows(await listKbLexiconAction(selectedKbId));
     } catch (err) {
-      toast((err as Error).message || "整理失败", "error");
+      toast((err as Error).message || "同义词表加载失败", "error");
     } finally {
-      setLlmBusy(false);
-      setLlmProgress("");
-      if (llmFileRef.current) llmFileRef.current.value = "";
+      setLexiconLoading(false);
+    }
+  };
+
+  const saveLexiconEntry = async () => {
+    if (!selectedKbId || lexiconSaving) return;
+    const aliases = lexiconAliases.split(/[,，\t]/).map((s) => s.trim()).filter(Boolean);
+    if (!lexiconTerm.trim() || !aliases.length) return;
+    setLexiconSaving(true);
+    try {
+      await saveKbLexiconAction(selectedKbId, lexiconTerm.trim(), aliases);
+      setLexiconTerm("");
+      setLexiconAliases("");
+      setLexiconRows(await listKbLexiconAction(selectedKbId));
+      toast("同义组已保存，后续问答检索生效", "success");
+    } catch (err) {
+      toast((err as Error).message || "保存失败", "error");
+    } finally {
+      setLexiconSaving(false);
+    }
+  };
+
+  const removeLexiconEntry = async (id: string) => {
+    if (!selectedKbId) return;
+    try {
+      await deleteKbLexiconAction(selectedKbId, id);
+      setLexiconRows((rows) => rows.filter((row) => row.id !== id));
+    } catch (err) {
+      toast((err as Error).message || "删除失败", "error");
+    }
+  };
+
+  const importLexicon = async () => {
+    if (!selectedKbId || !lexiconImportText.trim()) return;
+    try {
+      const result = await importKbLexiconAction(selectedKbId, lexiconImportText);
+      setLexiconImportNote(
+        `新增 ${result.added} · 更新 ${result.updated} · 跳过 ${result.skipped}${result.errors.length ? `（首条：${result.errors[0]}）` : ""}`,
+      );
+      setLexiconImportText("");
+      setLexiconRows(await listKbLexiconAction(selectedKbId));
+    } catch (err) {
+      toast((err as Error).message || "导入失败", "error");
     }
   };
 
@@ -463,40 +540,16 @@ export default function KnowledgeHome({
     }
   };
 
-  // 点击正文中的 [[双向链接]]：按 路径/文件名/标题/别名 匹配并打开目标页面
+  // 点击正文中的 [[双向链接]]：解析目标页面并打开，带锚点时滚到该小节
   const openWikiTarget = (targetRaw: string, anchor: string, alias: string) => {
-    const target = targetRaw.replace(/\.md$/i, "").trim().toLowerCase();
-    if (!target) return;
-    const fileNameOf = (path: string) => path.split("/").pop()?.replace(/\.md$/i, "").toLowerCase() ?? "";
-    let match = pages.find((page) => {
-      const fileName = fileNameOf(page.path);
-      const slugTail = page.slug.split("/").pop()?.toLowerCase();
-      return (
-        page.path.toLowerCase() === target ||
-        page.path.replace(/\.md$/i, "").toLowerCase() === target ||
-        fileName === target ||
-        page.title.toLowerCase() === target ||
-        (page.aliases ?? []).some((entry) => entry.toLowerCase() === target) ||
-        slugTail === target
-      );
-    });
-    // 精确匹配失败时（如被截断的未闭合链接），按文件名/标题前缀唯一匹配兜底。
-    if (!match) {
-      const candidates = pages.filter(
-        (page) => fileNameOf(page.path).startsWith(target) || page.title.toLowerCase().startsWith(target),
-      );
-      if (candidates.length === 1) match = candidates[0];
-    }
+    if (!targetRaw.trim()) return;
+    const match = resolveWikiPage(pages, targetRaw);
     if (!match) {
       toast(`未找到页面「${alias || targetRaw}」`, "info");
       return;
     }
     void openPage(match.path).then(() => {
-      if (anchor) {
-        setTimeout(() => {
-          document.querySelector(`#h-${slug(anchor)}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
-        }, 250);
-      }
+      if (anchor) scrollToHeading(anchor);
     });
   };
 
@@ -629,7 +682,7 @@ export default function KnowledgeHome({
       <div className="kb-workbench">
         {/* 左：目录结构树 */}
         <aside className="kb-wb-tree">
-          {/* 工具栏：左侧常驻搜索输入栏，右侧「更多操作」下拉（新建文件 / 新建文件夹 / LLM 整理） */}
+          {/* 工具栏：左侧常驻搜索输入栏，右侧「更多操作」下拉（新建文件 / 新建文件夹） */}
           <div className="kb-wb-toolbar">
             <div className="kb-wb-filter-wrap">
               <NavIcon name="search" size={14} />
@@ -680,21 +733,14 @@ export default function KnowledgeHome({
                     type="button"
                     role="menuitem"
                     className="kb-wb-more-item"
-                    onClick={() => { setMoreOpen(false); llmFileRef.current?.click(); }}
+                    onClick={() => { setMoreOpen(false); void openLexicon(); }}
                   >
                     <NavIcon name="sparkles" size={14} />
-                    LLM 整理
+                    同义词表
                   </button>
                 </div>
               )}
             </div>
-            <input
-              ref={llmFileRef}
-              type="file"
-              hidden
-              accept={MD_ACCEPT}
-              onChange={(e) => void llmConvert(e.target.files?.[0])}
-            />
           </div>
           {newFolderOpen && (
             <div className="kb-wb-folder-form">
@@ -719,7 +765,7 @@ export default function KnowledgeHome({
           )}
           <div className="kb-wb-tree-scroll">
             {pages.length === 0 ? (
-              <div className="kb-wb-empty">暂无页面。可在左侧「新建文件」或使用「LLM 整理」。</div>
+              <div className="kb-wb-empty">暂无页面。可在左侧「新建文件」创建。</div>
             ) : (
               <>
                 {tree.rootPages.map((page) => (
@@ -750,9 +796,8 @@ export default function KnowledgeHome({
                 <div className="kb-meta-item"><span>路径</span><b>{selectedKb?.path || "—"}</b></div>
                 <div className="kb-meta-item"><span>页面</span><b>{pages.length} 页</b></div>
               </div>
-              {llmBusy && <div className="wiki-llm-progress" style={{ marginTop: 10 }}>{llmProgress.slice(-600)}</div>}
               <p className="hint" style={{ marginTop: 14 }}>
-                左侧选择页面浏览；整理/编辑后的内容供用例生成检索增强。
+                左侧选择页面浏览；编辑后的内容供用例生成检索增强。
               </p>
             </div>
           )}
@@ -870,19 +915,34 @@ export default function KnowledgeHome({
                 if (detail.aliases.length > 0) props.push({ key: "aliases", icon: "text", value: detail.aliases.join("、") });
                 return (
                   <div className="wiki-viewer-props">
-                    <div className="wiki-viewer-props-head">笔记属性</div>
-                    {props.map((prop) => (
-                      <div className="wiki-viewer-prop-row" key={prop.key}>
-                        <span className="wiki-viewer-prop-key">
-                          <NavIcon name={prop.icon} size={16} />
-                          {prop.key}
-                        </span>
-                        <span className="wiki-viewer-prop-value">{prop.value}</span>
-                      </div>
-                    ))}
-                    <button type="button" className="wiki-viewer-prop-add" onClick={startEdit} title="在编辑器中修改 frontmatter">
-                      <NavIcon name="plus" size={12} /> 添加笔记属性
+                    {/* 可收起（默认收起）：标题行显示字段数，展开后才是属性行与添加入口 */}
+                    <button
+                      type="button"
+                      className="wiki-viewer-props-toggle"
+                      onClick={() => setPropsOpen((v) => !v)}
+                      aria-expanded={propsOpen}
+                    >
+                      <span className="wiki-viewer-props-head">笔记属性</span>
+                      <span className="wiki-viewer-props-count">{props.length}</span>
+                      {/* 收起显示 >（可展开），展开显示 ˅（可收起）——对齐文件树的层级指示 */}
+                      <NavIcon name={propsOpen ? "chevron-down" : "chevron-right"} size={15} />
                     </button>
+                    {propsOpen && (
+                      <>
+                        {props.map((prop) => (
+                          <div className="wiki-viewer-prop-row" key={prop.key}>
+                            <span className="wiki-viewer-prop-key">
+                              <NavIcon name={prop.icon} size={16} />
+                              {prop.key}
+                            </span>
+                            <span className="wiki-viewer-prop-value">{prop.value}</span>
+                          </div>
+                        ))}
+                        <button type="button" className="wiki-viewer-prop-add" onClick={startEdit} title="在编辑器中修改 frontmatter">
+                          <NavIcon name="plus" size={12} /> 添加笔记属性
+                        </button>
+                      </>
+                    )}
                   </div>
                 );
               })()}
@@ -950,6 +1010,71 @@ export default function KnowledgeHome({
         </main>
       </div>
 
+      {/* 同义词表管理（借鉴 Knowly 全局词表）：同义组在问答检索查询侧扩展召回，不重建索引 */}
+      <Modal open={lexiconOpen} title="同义词表" onClose={() => setLexiconOpen(false)} width={560}>
+        <p className="kb-lexicon-hint">
+          查询里出现主词或任一别名时，检索会把组内其它写法一并纳入（如「业务流程 = 需求 操作
+          总」），并在检索结果里标注同义映射。仅作用于本知识库的问答检索，保存即生效、无需重建索引。
+        </p>
+        <div className="kb-lexicon-list">
+          {lexiconLoading ? (
+            <div className="kb-wb-empty">加载中…</div>
+          ) : lexiconRows.length === 0 ? (
+            <div className="kb-wb-empty">暂无同义组。可在下方添加，或批量导入。</div>
+          ) : (
+            lexiconRows.map((row) => (
+              <div key={row.id} className="kb-lexicon-row">
+                <span className="kb-lexicon-term">{row.term}</span>
+                <span className="kb-lexicon-aliases">= {row.aliases.join(" / ")}</span>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label={`删除同义组 ${row.term}`}
+                  title="删除"
+                  onClick={() => void removeLexiconEntry(row.id)}
+                >
+                  <NavIcon name="x" size={13} />
+                </button>
+              </div>
+            ))
+          )}
+        </div>
+        <div className="kb-lexicon-form">
+          <input
+            className="input"
+            value={lexiconTerm}
+            onChange={(e) => setLexiconTerm(e.target.value)}
+            placeholder="主词（如：业务流程）"
+          />
+          <input
+            className="input"
+            value={lexiconAliases}
+            onChange={(e) => setLexiconAliases(e.target.value)}
+            placeholder="别名，多个用逗号分隔（如：需求 操作 总，需求总纲）"
+            onKeyDown={(e) => {
+              if (e.key === "Enter") void saveLexiconEntry();
+            }}
+          />
+          <button className="btn sm primary" disabled={lexiconSaving || !lexiconTerm.trim()} onClick={() => void saveLexiconEntry()}>
+            {lexiconSaving ? "保存中…" : "添加"}
+          </button>
+        </div>
+        <div className="kb-lexicon-import">
+          <textarea
+            className="input"
+            rows={3}
+            value={lexiconImportText}
+            onChange={(e) => setLexiconImportText(e.target.value)}
+            placeholder={"批量导入：每行「主词,别名,别名」，# 开头的行忽略\n如：公交卡,交通卡,卡证"}
+          />
+          <div className="kb-lexicon-import-actions">
+            {lexiconImportNote && <span className="kb-lexicon-note">{lexiconImportNote}</span>}
+            <button className="btn sm" disabled={!lexiconImportText.trim()} onClick={() => void importLexicon()}>
+              批量导入
+            </button>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }
